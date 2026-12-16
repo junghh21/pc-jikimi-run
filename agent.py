@@ -11,7 +11,6 @@ API = os.environ.get("WA_URL", "https://nucbox.okkjc.co.kr/v9/wa").rstrip("/") +
 GUI_URL = os.environ.get("GUI_URL", "http://127.0.0.1:8082/v1/chat/completions")
 GUI_TRIES = 3
 WIDTH, HEIGHT = 532, 364
-ORIGIN = [0, 0]
 CHUNK = 10000
 MOVE_ROUNDS = 20
 
@@ -85,22 +84,25 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class W {
-  [StructLayout(LayoutKind.Sequential)] public struct P { public int X; public int Y; }
   [StructLayout(LayoutKind.Sequential)] public struct R { public int L; public int T; public int Ri; public int B; }
-  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out R r, int size);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(P p);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out R r, int size);
 }
 '@
 [void][W]::SetProcessDPIAware()
-$dir = Join-Path $env:USERPROFILE '.jikimi\run_reports'
+$dir = Join-Path $env:USERPROFILE '.jikimi\\run_reports'
 New-Item -ItemType Directory -Force $dir | Out-Null
+"""
+
+FRAME = r"""$h = (Get-Process -Id %d).MainWindowHandle
+$w = New-Object W+R; [void][W]::GetWindowRect($h, [ref]$w)
+$f = New-Object W+R; [void][W]::DwmGetWindowAttribute($h, 9, [ref]$f, 16)
 """
 
 
@@ -171,28 +173,26 @@ def save_file(name, text):
 
 def open_window(name):
     out = pc(NATIVE + """$file = Join-Path $dir '%s'
-$p = Start-Process notepad.exe -ArgumentList ('"' + $file + '"') -PassThru
+$si = New-Object Diagnostics.ProcessStartInfo 'notepad.exe', ('"' + $file + '"')
+$si.WindowStyle = 'Minimized'
+$p = [Diagnostics.Process]::Start($si)
 for ($i = 0; $i -lt 40 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 250; $p.Refresh() }
-if ($p.MainWindowHandle -eq 0) { Stop-Process -Id $p.Id; throw 'no window' }
-[void][W]::ShowWindow($p.MainWindowHandle, 1)
-[void][W]::SetWindowPos($p.MainWindowHandle, [IntPtr](-1), 40, 40, %d, %d, 0x40)
-[void][W]::SetForegroundWindow($p.MainWindowHandle)
-Start-Sleep -Milliseconds 500
-$r = New-Object W+R
-[void][W]::DwmGetWindowAttribute($p.MainWindowHandle, 9, [ref]$r, 16)
-"pid=$($p.Id) left=$($r.L) top=$($r.T)\"""" % (name, WIDTH + 14, HEIGHT + 8))
-    found = re.search(r"pid=(\d+) left=(-?\d+) top=(-?\d+)", out)
-    ORIGIN[:] = int(found.group(2)), int(found.group(3))
-    pid = int(found.group(1))
-    click(pid, WIDTH // 2, HEIGHT // 2)
-    return pid
+if ($p.MainWindowHandle -eq 0) { $p.Kill(); throw 'no window' }
+$h = $p.MainWindowHandle
+[void][W]::SetWindowPos($h, [IntPtr]::Zero, -4000, 0, %d, %d, 0x14)
+[void][W]::ShowWindow($h, 4)
+[void][W]::SetWindowPos($h, [IntPtr]::Zero, -4000, 0, %d, %d, 0x14)
+"pid=$($p.Id)\"""" % (name, WIDTH + 14, HEIGHT + 8, WIDTH + 14, HEIGHT + 8))
+    return int(re.search(r"pid=(\d+)", out).group(1))
 
 
-def screenshot():
-    size = int(re.search(r"len=(\d+)", pc(NATIVE + """Start-Sleep -Milliseconds 700
+def screenshot(pid):
+    size = int(re.search(r"len=(\d+)", pc(NATIVE + FRAME % pid + """Start-Sleep -Milliseconds 700
+$full = New-Object Drawing.Bitmap ($w.Ri - $w.L), ($w.B - $w.T)
+$g = [Drawing.Graphics]::FromImage($full); $hdc = $g.GetHdc()
+[void][W]::PrintWindow($h, $hdc, 0); $g.ReleaseHdc($hdc)
 $bmp = New-Object Drawing.Bitmap %d, %d
-$g = [Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen(%d, %d, 0, 0, $bmp.Size)
+[Drawing.Graphics]::FromImage($bmp).DrawImage($full, -($f.L - $w.L), -($f.T - $w.T), $full.Width, $full.Height)
 $enc = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
 $opt = New-Object Drawing.Imaging.EncoderParameters 1
 $opt.Param[0] = New-Object Drawing.Imaging.EncoderParameter ([Drawing.Imaging.Encoder]::Quality), 40L
@@ -200,31 +200,25 @@ $ms = New-Object IO.MemoryStream
 $bmp.Save($ms, $enc, $opt)
 $b = [Convert]::ToBase64String($ms.ToArray())
 [IO.File]::WriteAllText((Join-Path $dir 'shot.b64'), $b)
-"len=$($b.Length)\"""" % (WIDTH, HEIGHT, ORIGIN[0], ORIGIN[1]))).group(1))
-    reads = [NATIVE + "$b = [IO.File]::ReadAllText((Join-Path $dir 'shot.b64')); $b.Substring(%d, %d)" % (at, min(CHUNK, size - at)) for at in range(0, size, CHUNK)]
+"len=$($b.Length)\"""" % (WIDTH, HEIGHT))).group(1))
+    reads = ["[IO.File]::ReadAllText((Join-Path $env:USERPROFILE '.jikimi\\run_reports\\shot.b64')).Substring(%d, %d)" % (at, min(CHUNK, size - at)) for at in range(0, size, CHUNK)]
     data = ""
     for start in range(0, len(reads), 8):
         for ok, body in relay(reads[start:start + 8]):
             if not ok:
                 raise RuntimeError("screenshot read failed")
             data += body
-    pc(NATIVE + "Remove-Item (Join-Path $dir 'shot.b64'); 'removed'")
+    pc("Remove-Item (Join-Path $env:USERPROFILE '.jikimi\\run_reports\\shot.b64'); 'removed'")
     if len(data) != size:
         raise RuntimeError("screenshot incomplete: %d of %d" % (len(data), size))
     return data
 
 
 def click(pid, x, y):
-    return pc(NATIVE + """$pt = New-Object W+P
-$pt.X = %d; $pt.Y = %d
-$owner = [uint32]0
-[void][W]::GetWindowThreadProcessId([W]::WindowFromPoint($pt), [ref]$owner)
-if ($owner -ne %d) { 'refused' } else {
-  [void][W]::SetCursorPos($pt.X, $pt.Y)
-  [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-  [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-  'clicked'
-}""" % (ORIGIN[0] + x, ORIGIN[1] + y, pid))
+    return pc(NATIVE + FRAME % pid + """$sx = $f.L + %d; $sy = $f.T + %d
+$lp = [IntPtr][long](($sy -shl 16) -bor ($sx -band 0xFFFF))
+$hit = [W]::SendMessage($h, 0x84, [IntPtr]::Zero, $lp)
+if ($hit -eq [IntPtr]20) { [void][W]::PostMessage($h, 0x112, [IntPtr]0xF060, $lp); 'clicked' } else { "no close button at that point (hit $hit)" }""" % (x, y))
 
 
 def window_alive(pid):
@@ -237,7 +231,7 @@ def gui_route(report_name):
     try:
         for attempt in range(GUI_TRIES):
             started = time.time()
-            image = screenshot()
+            image = screenshot(pid)
             prompt = "You are a GUI agent. Task: close this Notepad window using its close button.\nOutput exactly:\nThought: ...\nAction: click(start_box='(x,y)')"
             body = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image}}, {"type": "text", "text": prompt}]}], "temperature": 0, "max_tokens": 200}
             raw = http(GUI_URL, body, timeout=1200)["choices"][0]["message"].get("content") or ""
