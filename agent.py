@@ -274,7 +274,18 @@ def mover(text, args, stamp):
     return "total moved=%d mb=%d\n%s" % (total["moved"], total["mb"], lines[-1])
 
 
+def code_patch(args):
+    wa = API.rsplit("/jikimi/api", 1)[0]
+    try:
+        got = http(wa + "/code/op", {"op": "patch", "params": {"path": args["file"], "patch": args["patch"]}}, {"Authorization": "Bearer " + key()})
+    except urllib.error.HTTPError as exc:
+        return False, "patch refused %d: %s" % (exc.code, exc.read()[:600].decode("utf-8", "replace"))
+    return bool(got.get("ok")), "patched %s backup=%s\n%s" % (os.path.basename(args["file"]), got.get("backup_id"), str(got.get("diff") or "")[:2500])
+
+
 def run_tool(name, args, stamp, done):
+    if name == "code_patch":
+        return code_patch(args)
     if name in READS:
         return True, pc(script(READS[name], args, stamp))
     if name == "temp_old":
