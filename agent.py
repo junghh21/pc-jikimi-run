@@ -12,6 +12,14 @@ TOOL_URL = os.environ.get("TOOL_URL", "http://127.0.0.1:8081/v1/chat/completions
 GUI_URL = os.environ.get("GUI_URL", "http://127.0.0.1:8082/v1/chat/completions")
 GOAL = "Check this PC: free disk space, the processes using the most memory, and the size of the temp folder. Then finish with write_report."
 MAX_STEPS = 8
+XLAM_SYSTEM = """You are a helpful assistant that can use tools. You are developed by Salesforce xLAM team.
+You have access to a set of tools. When using tools, make calls in a single JSON array:
+
+[{"name": "tool_call_name", "arguments": {"name1": "value1", "name2": "value2"}}, ... (additional parallel tool calls as needed)]
+
+If no tool is suitable, state that explicitly. If the user's input lacks required parameters, ask for clarification. Do not interpret or respond until tool results are returned. Once they are available, process them or make additional calls if needed. For tasks that don't require tools, such as casual conversation or general advice, respond directly in plain text. The available tools are:
+
+"""
 GUI_TRIES = 3
 WIDTH, HEIGHT = 532, 364
 ORIGIN = [0, 0]
@@ -56,8 +64,13 @@ def key():
 
 def http(url, body=None, headers=None, timeout=90):
     req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(), headers=dict({"Content-Type": "application/json", "User-Agent": "pc-jikimi-run"}, **(headers or {})))
-    with urllib.request.urlopen(req, timeout=timeout) as res:
-        return json.load(res)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return json.load(res)
+    except urllib.error.HTTPError as exc:
+        if url in (TOOL_URL, GUI_URL):
+            say("model server %d: %s" % (exc.code, exc.read()[:300].decode("utf-8", "replace")))
+        raise
 
 
 def say(text):
@@ -205,7 +218,7 @@ def script_of(name, args):
 
 def choose(seen):
     done = "\n".join("- %s: %s" % (n, o[:600]) for n, o in seen) or "- nothing yet"
-    body = {"messages": [{"role": "user", "content": "%s\n\nAlready observed:\n%s\n\nCall exactly one next tool. Do not repeat a tool that already returned a result." % (GOAL, done)}], "tools": schemas(), "temperature": 0, "max_tokens": 200}
+    body = {"messages": [{"role": "system", "content": XLAM_SYSTEM + json.dumps([s["function"] for s in schemas()])}, {"role": "user", "content": "%s\n\nAlready observed:\n%s\n\nCall exactly one next tool. Do not repeat a tool that already returned a result." % (GOAL, done)}], "temperature": 0, "max_tokens": 200}
     return http(TOOL_URL, body, timeout=600)["choices"][0]["message"]
 
 
