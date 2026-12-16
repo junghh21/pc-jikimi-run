@@ -90,8 +90,13 @@ $s | Select-Object -First 20 | ForEach-Object { '{0} | {1} | {2} | start {3} | e
 """,
     "event_errors": r"""$name = __NAME__
 $e = @(Get-WinEvent -FilterHashtable @{LogName='System','Application'; Level=1,2; StartTime=(Get-Date).AddHours(-__HOURS__)} -ErrorAction SilentlyContinue)
-if ($name) { $want = '*' + [Management.Automation.WildcardPattern]::Escape($name) + '*'; $e = @($e | Where-Object { $_.ProviderName -like $want -or $_.Message -like $want }) }
 '{0} critical or error events in the last __HOURS__ hours' -f $e.Count
+if ($name) {
+  $want = '*' + [Management.Automation.WildcardPattern]::Escape($name) + '*'
+  $hit = @($e | Where-Object { $_.ProviderName -like $want -or $_.Message -like $want })
+  if ($hit.Count) { "{0} of them mention '{1}'" -f $hit.Count, $name; $e = $hit }
+  elseif ($e.Count) { "none mention '{0}' literally; the words may differ, so all causes are listed below" -f $name }
+}
 $e | Group-Object ProviderName, Id | Sort-Object Count -Descending | Select-Object -First 15 | ForEach-Object {
   $f = $_.Group | Sort-Object TimeCreated -Descending | Select-Object -First 1
   $m = (([string]$f.Message) -replace '\s+', ' ').Trim()
