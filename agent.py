@@ -310,9 +310,22 @@ def api(path, body=None):
     return http(API + path, body, {"Authorization": "Bearer " + key()})
 
 
+def more_steps(job):
+    try:
+        got = api("/runner/%s/replan" % job["id"], {})
+    except Exception as exc:
+        say("replan skipped: %s" % type(exc).__name__)
+        return []
+    if got.get("added"):
+        say("replanned: " + ", ".join(s["tool"] for s in got["steps"]))
+    return got.get("steps") or []
+
+
 def run(job):
-    done = []
-    for index, step in enumerate(job["steps"]):
+    done, queue, index = [], list(job["steps"]), 0
+    good = True
+    while queue:
+        step = queue.pop(0)
         started = time.time()
         try:
             ok, text = run_tool(step["tool"], step.get("args") or {}, job["id"], done)
@@ -322,9 +335,13 @@ def run(job):
         done.append((step["tool"], text))
         api("/runner/%s/report" % job["id"], {"tool": step["tool"], "ok": ok, "text": text[:4000], "secs": secs})
         say("step %d %s %s (%.0fs)" % (index, step["tool"], "ok" if ok else "failed", secs))
+        index += 1
+        good = ok
         if not ok:
-            return False
-    return True
+            queue = []
+        if not queue:
+            queue = more_steps(job)
+    return good
 
 
 def main():
