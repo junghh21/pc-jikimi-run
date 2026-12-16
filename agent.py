@@ -78,6 +78,29 @@ READS = {
     "temp_size": "$s = (Get-ChildItem $env:TEMP -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum; 'temp folder {0:N0} MB' -f ($s/1MB)",
 }
 
+LOOKUPS = {
+    "service_stopped": r"""$s = @(Get-CimInstance Win32_Service | Where-Object { $_.StartMode -eq 'Auto' -and $_.State -ne 'Running' } | Sort-Object @{e={$_.ExitCode -eq 0 -or $_.ExitCode -eq 1077}}, Name)
+'{0} automatic services are not running' -f $s.Count
+$s | Select-Object -First 30 | ForEach-Object { '{0} | {1} | {2} | exit {3}' -f $_.Name, $_.DisplayName, $_.State, $_.ExitCode }
+""",
+    "service_status": r"""$want = '*' + [Management.Automation.WildcardPattern]::Escape(__NAME__) + '*'
+$s = @(Get-CimInstance Win32_Service | Where-Object { $_.Name -like $want -or $_.DisplayName -like $want } | Sort-Object Name)
+'{0} services match' -f $s.Count
+$s | Select-Object -First 20 | ForEach-Object { '{0} | {1} | {2} | start {3} | exit {4}' -f $_.Name, $_.DisplayName, $_.State, $_.StartMode, $_.ExitCode }
+""",
+    "event_errors": r"""$name = __NAME__
+$e = @(Get-WinEvent -FilterHashtable @{LogName='System','Application'; Level=1,2; StartTime=(Get-Date).AddHours(-__HOURS__)} -ErrorAction SilentlyContinue)
+if ($name) { $want = '*' + [Management.Automation.WildcardPattern]::Escape($name) + '*'; $e = @($e | Where-Object { $_.ProviderName -like $want -or $_.Message -like $want }) }
+'{0} critical or error events in the last __HOURS__ hours' -f $e.Count
+$e | Group-Object ProviderName, Id | Sort-Object Count -Descending | Select-Object -First 15 | ForEach-Object {
+  $f = $_.Group | Sort-Object TimeCreated -Descending | Select-Object -First 1
+  $m = (([string]$f.Message) -replace '\s+', ' ').Trim()
+  if ($m.Length -gt 160) { $m = $m.Substring(0, 160) }
+  '{0}x {1} {2} {3} last {4:MM-dd HH:mm} | {5}' -f $_.Count, $f.LogName, $f.ProviderName, $f.Id, $f.TimeCreated, $m
+}
+""",
+}
+
 NATIVE = r"""$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @'
@@ -258,6 +281,8 @@ def gui_route(report_name):
 
 
 def script(text, args, stamp):
+    hours = max(1, min(168, int(args.get("hours", 24))))
+    text = text.replace("__HOURS__", str(hours)).replace("__NAME__", quote(str(args.get("name") or "")[:60]))
     return text.replace("__DAYS__", str(max(7, int(args.get("days", 30))))).replace("__COUNT__", str(max(1, min(10, int(args.get("count", 5)))))).replace("__STAMP__", stamp)
 
 
@@ -288,6 +313,8 @@ def run_tool(name, args, stamp, done):
         return code_patch(args)
     if name in READS:
         return True, pc(script(READS[name], args, stamp))
+    if name in LOOKUPS:
+        return True, pc(script(LOOKUPS[name], args, stamp))
     if name == "temp_old":
         return True, pc(script(WALK + "$f = @(Get-Old); '{0} files {1:N0} MB older than __DAYS__ days' -f $f.Count, (($f | Measure-Object Length -Sum).Sum/1MB)", args, stamp))
     if name == "temp_quarantine":
