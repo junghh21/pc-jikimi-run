@@ -1,6 +1,10 @@
 name: agent
 on:
   workflow_dispatch:
+    inputs:
+      run_id:
+        required: true
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -8,38 +12,41 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      WA_KEY: ${{ secrets.WA_KEY }}
+      WA_URL: ${{ secrets.WA_URL }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - id: plan
+        run: python3 agent.py plan
+      - id: models
+        if: steps.plan.outputs.screen == 'true'
+        uses: actions/cache/restore@v4
         with:
-          path: models
-          key: models-xlam2-3b-uitars-7b-q4
-      - name: models and server
-        env:
-          GH_TOKEN: ${{ github.token }}
+          path: |
+            models
+            llama
+          key: uitars-7b-q4-llama-b13359
+      - if: steps.plan.outputs.screen == 'true' && steps.models.outputs.cache-hit != 'true'
         run: |
           mkdir -p models llama
-          get() { [ -s "models/$2" ] || curl -sSfL --retry 3 -o "models/$2" "https://huggingface.co/$1/resolve/main/$2"; }
-          get Salesforce/xLAM-2-3b-fc-r-gguf xLAM-2-3B-fc-r-Q4_K_M.gguf
-          get mradermacher/UI-TARS-1.5-7B-GGUF UI-TARS-1.5-7B.Q4_K_M.gguf
-          get mradermacher/UI-TARS-1.5-7B-GGUF UI-TARS-1.5-7B.mmproj-Q8_0.gguf
-          url=$(gh api 'repos/ggml-org/llama.cpp/releases?per_page=30' -q '[.[].assets[] | select(.name | test("^llama-b[0-9]+-bin-ubuntu-x64.tar.gz$"))][0].browser_download_url')
-          curl -sSfL --retry 3 "$url" | tar xz -C llama
-          bin=$(dirname "$(find llama -name llama-server -type f | head -1)")
-          echo "BIN=$PWD/$bin" >> "$GITHUB_ENV"
-      - name: agent
-        env:
-          WA_KEY: ${{ secrets.WA_KEY }}
-          PC_HOST: ${{ secrets.PC_HOST }}
-          WA_URL: ${{ secrets.WA_URL }}
-        run: |
-          export LD_LIBRARY_PATH="$BIN"
-          "$BIN/llama-server" -m models/xLAM-2-3B-fc-r-Q4_K_M.gguf --jinja -c 4096 -t 4 --port 8081 > tool.log 2>&1 &
-          "$BIN/llama-server" -m models/UI-TARS-1.5-7B.Q4_K_M.gguf --mmproj models/UI-TARS-1.5-7B.mmproj-Q8_0.gguf --jinja -c 4096 -t 4 --port 8082 > gui.log 2>&1 &
-          for port in 8081 8082; do
-            ok=0
-            for i in $(seq 120); do curl -sf "http://127.0.0.1:$port/health" > /dev/null && ok=1 && break; sleep 5; done
-            [ $ok = 1 ] || { echo "server $port did not start"; grep -iE "error|fail" tool.log gui.log | tail -15; exit 1; }
+          for f in UI-TARS-1.5-7B.Q4_K_M.gguf UI-TARS-1.5-7B.mmproj-Q8_0.gguf; do
+            curl -sSfL --retry 3 -o "models/$f" "https://huggingface.co/mradermacher/UI-TARS-1.5-7B-GGUF/resolve/main/$f"
           done
-          python agent.py
+          curl -sSfL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b13359/llama-b13359-bin-ubuntu-x64.tar.gz | tar xz -C llama
+      - if: steps.plan.outputs.screen == 'true' && steps.models.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            models
+            llama
+          key: uitars-7b-q4-llama-b13359
+      - if: steps.plan.outputs.screen == 'true'
+        run: |
+          bin=$(dirname "$(find "$PWD/llama" -name llama-server -type f | head -1)")
+          LD_LIBRARY_PATH="$bin" nohup "$bin/llama-server" -m models/UI-TARS-1.5-7B.Q4_K_M.gguf --mmproj models/UI-TARS-1.5-7B.mmproj-Q8_0.gguf --jinja -c 4096 -t 4 --port 8082 > gui.log 2>&1 &
+          for i in $(seq 120); do curl -sf http://127.0.0.1:8082/health > /dev/null && exit 0; sleep 5; done
+          grep -iE "error|fail" gui.log | tail -15; exit 1
+      - run: python3 agent.py

@@ -7,30 +7,76 @@ import time
 import urllib.error
 import urllib.request
 
-API = os.environ.get("WA_URL", "https://nucbox.okkjc.co.kr/v9/wa").rstrip("/") + "/jikimi/api/hosts"
-TOOL_URL = os.environ.get("TOOL_URL", "http://127.0.0.1:8081/v1/chat/completions")
+API = os.environ.get("WA_URL", "https://nucbox.okkjc.co.kr/v9/wa").rstrip("/") + "/jikimi/api"
 GUI_URL = os.environ.get("GUI_URL", "http://127.0.0.1:8082/v1/chat/completions")
-GOAL = "Check this PC: free disk space, the processes using the most memory, and the size of the temp folder. Then finish with write_report."
-MAX_STEPS = 8
-XLAM_SYSTEM = """You are a helpful assistant that can use tools. You are developed by Salesforce xLAM team.
-You have access to a set of tools. When using tools, make calls in a single JSON array:
-
-[{"name": "tool_call_name", "arguments": {"name1": "value1", "name2": "value2"}}, ... (additional parallel tool calls as needed)]
-
-If no tool is suitable, state that explicitly. If the user's input lacks required parameters, ask for clarification. Do not interpret or respond until tool results are returned. Once they are available, process them or make additional calls if needed. For tasks that don't require tools, such as casual conversation or general advice, respond directly in plain text. The available tools are:
-
-"""
 GUI_TRIES = 3
 WIDTH, HEIGHT = 532, 364
 ORIGIN = [0, 0]
 CHUNK = 10000
-TRACE = []
+MOVE_ROUNDS = 20
 
-TOOLS = {
-    "disk_free": {"description": "Free and total space of every local disk", "parameters": {}, "script": "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { '{0} free {1:N1} GB of {2:N1} GB' -f $_.DeviceID, ($_.FreeSpace/1GB), ($_.Size/1GB) }"},
-    "memory_top": {"description": "Processes using the most memory", "parameters": {"count": {"type": "integer", "description": "how many processes, 1 to 10"}}, "script": "Get-Process | Group-Object Name | ForEach-Object { [pscustomobject]@{n=$_.Name; m=($_.Group | Measure-Object WorkingSet64 -Sum).Sum} } | Sort-Object m -Descending | Select-Object -First __COUNT__ | ForEach-Object { '{0} {1:N0} MB' -f $_.n, ($_.m/1MB) }"},
-    "temp_size": {"description": "Total size of the user temp folder", "parameters": {}, "script": "$s = (Get-ChildItem $env:TEMP -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum; 'temp folder {0:N0} MB' -f ($s/1MB)"},
-    "write_report": {"description": "Write the report from everything observed so far. Call this last.", "parameters": {}, "script": ""},
+WALK = r"""$ErrorActionPreference = 'Stop'
+$base = (Get-Item -LiteralPath $env:TEMP -Force).FullName.TrimEnd('\')
+$cut = (Get-Date).AddDays(-__DAYS__)
+function Get-Files($root, $skip) {
+  $stack = New-Object Collections.Stack
+  $stack.Push($root)
+  while ($stack.Count) {
+    foreach ($e in @(Get-ChildItem -LiteralPath $stack.Pop() -Force -ErrorAction SilentlyContinue)) {
+      if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+      if ($e.PSIsContainer) { if ($e.FullName -ne $skip) { $stack.Push($e.FullName) } } else { $e }
+    }
+  }
+}
+function Get-Old { Get-Files $base (Join-Path $base 'claude') | Where-Object { $_.LastWriteTime -lt $cut -and $_.CreationTime -lt $cut } }
+$pointer = Join-Path $env:USERPROFILE '.jikimi\quarantine_last.txt'
+"""
+
+QUARANTINE = r"""$files = @(Get-Old)
+$size = ($files | Measure-Object Length -Sum).Sum
+$disk = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Where-Object DeviceID -ne $env:SystemDrive | Sort-Object FreeSpace -Descending | Select-Object -First 1
+if (-not $disk -or $disk.FreeSpace -lt $size + 5GB) { throw 'no other drive with enough free space' }
+$root = Join-Path ($disk.DeviceID + '\') 'jikimi_quarantine\__STAMP__'
+New-Item -ItemType Directory -Force $root | Out-Null
+New-Item -ItemType Directory -Force (Split-Path $pointer) | Out-Null
+[IO.File]::WriteAllText($pointer, $root)
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$moved = 0; $failed = 0; $bytes = 0; $left = 0
+for ($i = 0; $i -lt $files.Count; $i++) {
+  if ($clock.Elapsed.TotalSeconds -gt 60) { $left = $files.Count - $i; break }
+  $f = $files[$i]
+  try {
+    $to = Join-Path $root $f.FullName.Substring($base.Length + 1)
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to))
+    Move-Item -LiteralPath $f.FullName -Destination $to
+    $moved++; $bytes += $f.Length
+  } catch { $failed++ }
+}
+'moved={0} mb={1:N0} failed={2} left={3} to={4}' -f $moved, ($bytes/1MB), $failed, $left, $root
+"""
+
+RESTORE = r"""if (-not (Test-Path -LiteralPath $pointer)) { throw 'nothing to restore' }
+$root = [IO.File]::ReadAllText($pointer).Trim()
+$files = @(Get-Files $root '')
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$moved = 0; $failed = 0; $left = 0
+for ($i = 0; $i -lt $files.Count; $i++) {
+  if ($clock.Elapsed.TotalSeconds -gt 60) { $left = $files.Count - $i; break }
+  try {
+    $to = Join-Path $base $files[$i].FullName.Substring($root.Length + 1)
+    if (Test-Path -LiteralPath $to) { $failed++; continue }
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to))
+    Move-Item -LiteralPath $files[$i].FullName -Destination $to
+    $moved++
+  } catch { $failed++ }
+}
+'moved={0} failed={1} left={2}' -f $moved, $failed, $left
+"""
+
+READS = {
+    "disk_free": "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { '{0} free {1:N1} GB of {2:N1} GB' -f $_.DeviceID, ($_.FreeSpace/1GB), ($_.Size/1GB) }",
+    "memory_top": "Get-Process | Group-Object Name | ForEach-Object { [pscustomobject]@{n=$_.Name; m=($_.Group | Measure-Object WorkingSet64 -Sum).Sum} } | Sort-Object m -Descending | Select-Object -First __COUNT__ | ForEach-Object { '{0} {1:N0} MB' -f $_.n, ($_.m/1MB) }",
+    "temp_size": "$s = (Get-ChildItem $env:TEMP -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum; 'temp folder {0:N0} MB' -f ($s/1MB)",
 }
 
 NATIVE = r"""$ErrorActionPreference = 'Stop'
@@ -68,7 +114,7 @@ def http(url, body=None, headers=None, timeout=90):
         with urllib.request.urlopen(req, timeout=timeout) as res:
             return json.load(res)
     except urllib.error.HTTPError as exc:
-        if url in (TOOL_URL, GUI_URL):
+        if url == GUI_URL:
             say("model server %d: %s" % (exc.code, exc.read()[:300].decode("utf-8", "replace")))
         raise
 
@@ -83,7 +129,7 @@ def relay(scripts, wait=180):
     steps = [{"kind": "powershell", "shell": "powershell", "command": s, "timeout": 120} for s in scripts]
     for attempt in range(3):
         try:
-            row = http("%s/%s/commands" % (API, host), {"kind": "relay_exec", "params": {"steps": steps}}, auth)
+            row = http("%s/hosts/%s/commands" % (API, host), {"kind": "relay_exec", "params": {"steps": steps}}, auth)
             break
         except urllib.error.HTTPError as exc:
             say("pc command post %d: %s" % (exc.code, exc.read()[:200].decode("utf-8", "replace")))
@@ -94,7 +140,7 @@ def relay(scripts, wait=180):
     while time.time() < end:
         time.sleep(2)
         try:
-            rows = http("%s/%s/commands?limit=20" % (API, host), None, auth)
+            rows = http("%s/hosts/%s/commands?limit=20" % (API, host), None, auth)
         except (urllib.error.URLError, TimeoutError):
             continue
         got = next((r for r in rows if r.get("id") == row["id"]), None)
@@ -185,68 +231,6 @@ def window_alive(pid):
     return pc("Start-Sleep -Milliseconds 800; if (Get-Process -Id %d -ErrorAction SilentlyContinue) { 'alive' } else { 'gone' }" % pid) == "alive"
 
 
-def schemas():
-    return [{"type": "function", "function": {"name": name, "description": t["description"], "parameters": {"type": "object", "properties": t["parameters"], "required": []}}} for name, t in TOOLS.items()]
-
-
-def parse_call(message):
-    for call in message.get("tool_calls") or []:
-        fn = call.get("function") or {}
-        args = fn.get("arguments") or {}
-        return fn.get("name"), json.loads(args) if isinstance(args, str) else args
-    found = re.search(r"\[.*\]|\{.*\}", message.get("content") or "", re.S)
-    if not found:
-        return None, {}
-    try:
-        data = json.loads(found.group(0))
-    except ValueError:
-        return None, {}
-    data = data[0] if isinstance(data, list) and data else data
-    return (data.get("name"), data.get("arguments") or {}) if isinstance(data, dict) else (None, {})
-
-
-def script_of(name, args):
-    script = TOOLS[name]["script"]
-    if name == "memory_top":
-        try:
-            count = int(args.get("count", 5))
-        except (TypeError, ValueError):
-            count = 5
-        script = script.replace("__COUNT__", str(max(1, min(10, count))))
-    return script
-
-
-def choose(seen):
-    done = "\n".join("- %s: %s" % (n, o[:600]) for n, o in seen) or "- nothing yet"
-    body = {"messages": [{"role": "system", "content": XLAM_SYSTEM + json.dumps([s["function"] for s in schemas()])}, {"role": "user", "content": "%s\n\nAlready observed:\n%s\n\nCall exactly one next tool. Do not repeat a tool that already returned a result." % (GOAL, done)}], "temperature": 0, "max_tokens": 200}
-    return http(TOOL_URL, body, timeout=600)["choices"][0]["message"]
-
-
-def tool_route():
-    seen, repeats = [], 0
-    for step in range(MAX_STEPS):
-        started = time.time()
-        message = choose(seen)
-        name, args = parse_call(message)
-        valid = name in TOOLS
-        TRACE.append({"step": step, "route": "tool", "raw": message, "name": name, "valid": valid, "model_s": round(time.time() - started, 1)})
-        if not valid or any(n == name for n, _ in seen):
-            repeats += 1
-            say("step %d tool rejected (%s)" % (step, "repeat" if valid else "unknown name"))
-            if repeats >= GUI_TRIES:
-                break
-            continue
-        if name == "write_report":
-            say("step %d tool write_report" % step)
-            return seen, True
-        repeats = 0
-        out = pc(script_of(name, args))
-        seen.append((name, out))
-        TRACE[-1]["observation"] = out
-        say("step %d tool %s ok (%.0fs)" % (step, name, time.time() - started))
-    return seen, False
-
-
 def gui_route(report_name):
     pid = open_window(report_name)
     say("gui window opened")
@@ -258,8 +242,7 @@ def gui_route(report_name):
             body = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image}}, {"type": "text", "text": prompt}]}], "temperature": 0, "max_tokens": 200}
             raw = http(GUI_URL, body, timeout=1200)["choices"][0]["message"].get("content") or ""
             point = re.search(r"Action:.*?\(\s*(\d+)\s*,\s*(\d+)", raw, re.S)
-            row = {"route": "gui", "attempt": attempt, "raw": raw, "model_s": round(time.time() - started, 1)}
-            TRACE.append(row)
+            row = {}
             if not point:
                 say("gui attempt %d: no action" % attempt)
                 continue
@@ -280,24 +263,82 @@ def gui_route(report_name):
             say("gui window closed by the tool route fallback")
 
 
+def script(text, args, stamp):
+    return text.replace("__DAYS__", str(max(7, int(args.get("days", 30))))).replace("__COUNT__", str(max(1, min(10, int(args.get("count", 5)))))).replace("__STAMP__", stamp)
+
+
+def mover(text, args, stamp):
+    total, lines = {"moved": 0, "mb": 0}, []
+    for _ in range(MOVE_ROUNDS):
+        out = pc(script(WALK + text, args, stamp))
+        got = dict(re.findall(r"(\w+)=([\d,]+)", out))
+        lines.append(out)
+        for key in total:
+            total[key] += int(got.get(key, "0").replace(",", ""))
+        if not int(got.get("left", "0").replace(",", "")) or not int(got.get("moved", "0").replace(",", "")):
+            break
+    return "total moved=%d mb=%d\n%s" % (total["moved"], total["mb"], lines[-1])
+
+
+def run_tool(name, args, stamp, done):
+    if name in READS:
+        return True, pc(script(READS[name], args, stamp))
+    if name == "temp_old":
+        return True, pc(script(WALK + "$f = @(Get-Old); '{0} files {1:N0} MB older than __DAYS__ days' -f $f.Count, (($f | Measure-Object Length -Sum).Sum/1MB)", args, stamp))
+    if name == "temp_quarantine":
+        return True, mover(QUARANTINE, args, stamp)
+    if name == "temp_restore":
+        return True, mover(RESTORE, args, stamp)
+    if name == "screen_close_report":
+        report = "report-%s.txt" % stamp
+        save_file(report, "\r\n\r\n".join("[%s]\r\n%s" % (n, o[:600]) for n, o in done))
+        closed = gui_route(report)
+        return closed, "report %s, closed by the screen model: %s" % (report, closed)
+    raise ValueError("unknown tool " + name)
+
+
+def screen_needed(job):
+    return any(s["tool"] == "screen_close_report" for s in job["steps"])
+
+
+def api(path, body=None):
+    return http(API + path, body, {"Authorization": "Bearer " + key()})
+
+
+def run(job):
+    done = []
+    for index, step in enumerate(job["steps"]):
+        started = time.time()
+        try:
+            ok, text = run_tool(step["tool"], step.get("args") or {}, job["id"], done)
+        except Exception as exc:
+            ok, text = False, "%s: %s" % (type(exc).__name__, str(exc)[:600])
+        secs = round(time.time() - started, 1)
+        done.append((step["tool"], text))
+        api("/runner/%s/report" % job["id"], {"tool": step["tool"], "ok": ok, "text": text[:4000], "secs": secs})
+        say("step %d %s %s (%.0fs)" % (index, step["tool"], "ok" if ok else "failed", secs))
+        if not ok:
+            return False
+    return True
+
+
 def main():
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(time.time() + 9 * 3600))
-    started = time.time()
-    seen, finished = tool_route()
-    report = "지키미 PC 점검 %s\r\n\r\n%s\r\n" % (stamp, "\r\n\r\n".join("[%s]\r\n%s" % (n, o) for n, o in seen))
-    name = "report-%s.txt" % stamp
-    save_file(name, report)
-    say("report saved on the PC (%d observations)" % len(seen))
-    closed = None
-    try:
-        closed = gui_route(name)
-    except Exception as exc:
-        TRACE.append({"route": "gui", "error": str(exc)[:500]})
-        say("gui route failed: %s" % type(exc).__name__)
-    summary = {"observations": len(seen), "model_called_write_report": finished, "gui_closed_window": closed, "rejected_calls": sum(1 for t in TRACE if t.get("valid") is False), "secs": round(time.time() - started)}
-    save_file("trace-%s.json" % stamp, json.dumps({"summary": summary, "trace": TRACE}, ensure_ascii=False, indent=1)[:60000])
-    say("summary " + json.dumps(summary))
-    return 0 if len(seen) >= 3 and closed else 1
+    rid = os.environ["RUN_ID"]
+    if not re.fullmatch(r"j[0-9a-f]{12}", rid):
+        raise SystemExit("bad run id")
+    job = api("/runner/" + rid)
+    if job["state"] not in ("approved", "dispatched", "running"):
+        raise SystemExit("job is not approved: " + job["state"])
+    if sys.argv[1:] == ["plan"]:
+        with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+            fh.write("screen=%s\n" % str(screen_needed(job)).lower())
+        say("steps: " + ", ".join(s["tool"] for s in job["steps"]))
+        return 0
+    os.environ["PC_HOST"] = job["host"]
+    ok = run(job)
+    api("/runner/%s/report" % rid, {"state": "done" if ok else "failed"})
+    say("job " + ("done" if ok else "failed"))
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
