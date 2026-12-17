@@ -23,7 +23,7 @@ def main():
         started = time.time()
         subprocess.run(["curl", "-sSfL", "--retry", "3", "-o", "models/advisor.gguf", "https://huggingface.co/%s/resolve/main/%s" % (spec["repo"], spec["file"])], check=True)
         print("== %s download %.0fs" % (name, time.time() - started), flush=True)
-        server = subprocess.Popen([binary, "-m", "models/advisor.gguf", "-c", "4096", "-t", "4", "--port", str(PORT)], env=dict(os.environ, LD_LIBRARY_PATH=os.path.dirname(binary)), stdout=open("adv.log", "w"), stderr=subprocess.STDOUT)
+        server = subprocess.Popen([binary, "-m", "models/advisor.gguf", "-c", "6144", "-t", "4", "--port", str(PORT)], env=dict(os.environ, LD_LIBRARY_PATH=os.path.dirname(binary)), stdout=open("adv.log", "w"), stderr=subprocess.STDOUT)
         try:
             for _ in range(120):
                 try:
@@ -41,7 +41,7 @@ def main():
                 raw = post("/completion", {"prompt": text, "n_predict": 350, "temperature": 0.2, "json_schema": data["schema"]})["content"]
                 try:
                     got = json.loads(raw)
-                    shown = "risk=%s concerns=%s advice=%s" % (got["risk"], got["concerns"], got["advice"])
+                    shown = "suspicion=%s findings=%s workflow=%s" % (got["suspicion"], got["findings"], got["workflow"])
                 except ValueError:
                     shown = "UNPARSED " + raw[:200]
                 print("%s | %s | want %s | %.0fs | %s" % (name, case["name"], case["expect"], time.time() - began, shown[:420]), flush=True)

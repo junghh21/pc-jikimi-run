@@ -369,7 +369,7 @@ def security_opinion(rid):
         subprocess.run(["curl", "-sSfL", "--retry", "3", "--max-time", "480", "-o", "models/advisor.gguf", "https://huggingface.co/%s/resolve/main/%s" % (given["repo"], given["file"])], check=True)
         binary = glob.glob(os.path.join(os.getcwd(), "llama", "**", "llama-server"), recursive=True)[0]
         env = dict(os.environ, LD_LIBRARY_PATH=os.path.dirname(binary))
-        server = subprocess.Popen([binary, "-m", "models/advisor.gguf", "-c", "4096", "-t", "4", "--port", "8084"], env=env, stdout=open("advisor.log", "w"), stderr=subprocess.STDOUT)
+        server = subprocess.Popen([binary, "-m", "models/advisor.gguf", "-c", "6144", "-t", "4", "--port", "8084"], env=env, stdout=open("advisor.log", "w"), stderr=subprocess.STDOUT)
         for _ in range(100):
             try:
                 urllib.request.urlopen(ADVISOR + "/health", timeout=3).read()
@@ -416,7 +416,7 @@ def more_steps(job, index):
 
 
 def run(job):
-    done, queue, index = [], list(job["steps"]), 0
+    done, queue, index, opined = [], list(job["steps"]), 0, False
     good = True
     while queue:
         step = queue.pop(0)
@@ -434,6 +434,9 @@ def run(job):
         if not ok:
             queue = []
         if not queue:
+            if good and not opined and job.get("advisor"):
+                opined = True
+                security_opinion(job["id"])
             queue = more_steps(job, index)
     return good
 
@@ -457,8 +460,6 @@ def main():
         say("steps: " + ", ".join(s["tool"] for s in job["steps"]))
     if job["state"] not in ("approved", "dispatched", "running"):
         raise SystemExit("job is not approved: " + job["state"])
-    if job.get("advisor"):
-        security_opinion(rid)
     os.environ["PC_HOST"] = job["host"]
     ok = run(job)
     api("/runner/%s/report" % rid, {"state": "done" if ok else "failed"})
