@@ -81,6 +81,98 @@ READS = {
 }
 
 LOOKUPS = {
+    "firewall_status": r"""$p = @(Get-NetFirewallProfile)
+foreach ($x in $p) { '{0}: firewall {1}, inbound default {2}' -f $x.Name, $(if ($x.Enabled -eq 1) { 'on' } else { 'OFF' }), $x.DefaultInboundAction }
+foreach ($x in $p) { if ($x.Enabled -ne 1) { 'WARNING: {0} profile firewall is off' -f $x.Name } }
+$listen = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -notin '127.0.0.1', '::1' } | Sort-Object LocalPort -Unique)
+'{0} ports listen on a non-loopback address' -f $listen.Count
+$listen | Select-Object -First 20 | ForEach-Object { '{0} {1} {2}' -f $_.LocalPort, $_.LocalAddress, (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName }
+foreach ($risky in 3389, 445, 135, 5985, 23, 22) { if ($listen | Where-Object LocalPort -eq $risky) { 'WARNING: port {0} is listening for outside connections' -f $risky } }
+""",
+    "patch_level": r"""$v = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+'{0} {1} build {2}.{3}' -f $v.ProductName, $v.DisplayVersion, $v.CurrentBuild, $v.UBR
+$hf = @(Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 5)
+$hf | ForEach-Object { '{0} {1:yyyy-MM-dd} {2}' -f $_.HotFixID, $_.InstalledOn, $_.Description }
+if ($hf.Count) { $days = [int]((Get-Date) - $hf[0].InstalledOn).TotalDays; 'last update {0} days ago' -f $days; if ($days -gt 60) { 'WARNING: no update installed for {0} days' -f $days } }
+try { $m = Get-MpComputerStatus -ErrorAction Stop; 'Defender realtime {0}, signature age {1} days' -f $m.RealTimeProtectionEnabled, $m.AntivirusSignatureAge; if (-not $m.RealTimeProtectionEnabled) { 'WARNING: Defender real-time protection is off' } } catch { 'Defender status unavailable' }
+""",
+    "router_check": r"""$ErrorActionPreference = 'SilentlyContinue'
+$gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).NextHop
+if (-not $gw) { 'no default gateway found' } else {
+$latin = [Text.Encoding]::GetEncoding(28591)
+function Probe($ip, $port, $send, $ms) {
+  $c = New-Object Net.Sockets.TcpClient
+  try {
+    if (-not $c.ConnectAsync($ip, $port).Wait(1500)) { return $null }
+    $s = $c.GetStream(); $s.ReadTimeout = $ms; $s.WriteTimeout = 1500
+    $b = $latin.GetBytes($send); $s.Write($b, 0, $b.Length)
+    $buf = New-Object byte[] 4096; $all = ''
+    for ($k = 0; $k -lt 3; $k++) { $n = 0; try { $n = $s.Read($buf, 0, 4096) } catch { $n = 0 }; if ($n -le 0) { break }; $all += $latin.GetString($buf, 0, $n) }
+    return $all
+  } catch { return $null } finally { $c.Close() }
+}
+'gateway {0}' -f $gw
+$ports = 21,22,23,25,53,80,443,1080,1081,2323,3128,3129,5555,7547,8080,8081,8118,8291,8443,8888,9050,9090,37215,52869
+$tries = foreach ($p in $ports) { $c = New-Object Net.Sockets.TcpClient; [pscustomobject]@{ p = $p; c = $c; t = $c.ConnectAsync($gw, $p) } }
+Start-Sleep -Milliseconds 1500
+$open = @($tries | Where-Object { $_.t.IsCompleted -and -not $_.t.IsFaulted -and $_.c.Connected } | ForEach-Object { $_.p })
+$tries | ForEach-Object { $_.c.Close() }
+'open tcp ports on the gateway: {0}' -f ($(if ($open.Count) { $open -join ' ' } else { 'none of the ' + $ports.Count + ' checked' }))
+foreach ($p in 23, 2323, 5555, 7547, 8291, 37215, 52869) { if ($open -contains $p) { 'WARNING: gateway port {0} is a router management or often-exploited port' -f $p } }
+$crlf = [string][char]13 + [string][char]10
+foreach ($p in $open) {
+  $r = Probe $gw $p ('CONNECT example.com:443 HTTP/1.1' + $crlf + 'Host: example.com:443' + $crlf + $crlf) 1500
+  if ($r -match '^HTTP/\d\.\d 200') { 'WARNING: port {0} accepts an HTTP CONNECT tunnel (open proxy)' -f $p }
+  $r = Probe $gw $p ('GET http://example.com/ HTTP/1.1' + $crlf + 'Host: example.com' + $crlf + 'Connection: close' + $crlf + $crlf) 2500
+  if ($r -match 'Example Domain') { 'WARNING: port {0} forwards plain HTTP requests (open proxy)' -f $p }
+  elseif ($r -match '^HTTP/') {
+    $srv = [regex]::Match($r, '(?im)^server:\s*(.+?)\s*$').Groups[1].Value
+    $title = [regex]::Match($r, '(?is)<title>\s*(.*?)\s*</title>').Groups[1].Value
+    'port {0} web: status {1}, server [{2}], title [{3}]' -f $p, $r.Substring(9, 3), $srv, $title
+  }
+  $r = Probe $gw $p ([string][char]5 + [string][char]1 + [string][char]0) 1500
+  if ($r -and $r.Length -ge 2 -and [int][char]$r[0] -eq 5 -and [int][char]$r[1] -eq 0) { 'WARNING: port {0} answers as a SOCKS5 proxy without a login' -f $p }
+}
+$loc = $null
+try {
+  $u = New-Object Net.Sockets.UdpClient
+  $u.Client.ReceiveTimeout = 1500
+  $m = [Text.Encoding]::ASCII.GetBytes('M-SEARCH * HTTP/1.1' + $crlf + 'HOST: 239.255.255.250:1900' + $crlf + 'MAN: "ssdp:discover"' + $crlf + 'MX: 1' + $crlf + 'ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1' + $crlf + $crlf)
+  [void]$u.Send($m, $m.Length, $gw, 1900)
+  [void]$u.Send($m, $m.Length, '239.255.255.250', 1900)
+  $until = (Get-Date).AddSeconds(4)
+  while (-not $loc -and (Get-Date) -lt $until) {
+    $ep = New-Object Net.IPEndPoint([Net.IPAddress]::Any, 0)
+    $d = $null; try { $d = $u.Receive([ref]$ep) } catch { break }
+    $t = [Text.Encoding]::ASCII.GetString($d)
+    if ($ep.Address.ToString() -eq $gw -and $t -match '(?im)^location:\s*(\S+)') { $loc = $Matches[1] }
+  }
+  $u.Close()
+} catch {}
+if (-not $loc) { 'UPnP: the gateway did not answer a discovery request (off or unsupported)' } else {
+  'UPnP: the gateway answers discovery, description {0}' -f $loc
+  $x = [string](Invoke-WebRequest -UseBasicParsing -Uri $loc -TimeoutSec 4).Content
+  $svc = [regex]::Matches($x, '(?s)<service>.*?</service>') | Where-Object { $_.Value -match 'WAN(IP|PPP)Connection' } | Select-Object -First 1
+  if (-not $svc) { 'UPnP: no WAN connection service in the description' } else {
+    $type = [regex]::Match($svc.Value, '<serviceType>(.*?)</serviceType>').Groups[1].Value
+    $ctl = [regex]::Match($svc.Value, '<controlURL>(.*?)</controlURL>').Groups[1].Value
+    $url = ([Uri]$loc).GetLeftPart([UriPartial]::Authority) + $(if ($ctl.StartsWith('/')) { $ctl } else { '/' + $ctl })
+    $count = 0
+    for ($i = 0; $i -lt 40; $i++) {
+      $body = '<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:GetGenericPortMappingEntry xmlns:u="' + $type + '"><NewPortMappingIndex>' + $i + '</NewPortMappingIndex></u:GetGenericPortMappingEntry></s:Body></s:Envelope>'
+      $res = $null
+      try { $res = Invoke-WebRequest -UseBasicParsing -Uri $url -Method Post -Body $body -ContentType 'text/xml; charset="utf-8"' -Headers @{ SOAPAction = '"' + $type + '#GetGenericPortMappingEntry"' } -TimeoutSec 4 -ErrorAction Stop } catch { break }
+      $c = [string]$res.Content
+      $f = { param($n) [regex]::Match($c, "<$n>(.*?)</$n>").Groups[1].Value }
+      $count++
+      'mapping {0}: external {1} {2} -> {3}:{4} remote [{5}] [{6}]' -f $i, (& $f 'NewExternalPort'), (& $f 'NewProtocol'), (& $f 'NewInternalClient'), (& $f 'NewInternalPort'), (& $f 'NewRemoteHost'), (& $f 'NewPortMappingDescription')
+    }
+    'UPnP port mappings: {0}' -f $count
+    if ($count) { 'WARNING: {0} UPnP port mappings exist; check that every internal address is a device you know' -f $count }
+  }
+}
+}
+""",
     "service_stopped": r"""$s = @(Get-CimInstance Win32_Service | Where-Object { $_.StartMode -eq 'Auto' -and $_.State -ne 'Running' } | Sort-Object @{e={$_.ExitCode -eq 0 -or $_.ExitCode -eq 1077}}, Name)
 '{0} automatic services are not running' -f $s.Count
 $s | Select-Object -First 30 | ForEach-Object { '{0} | {1} | {2} | exit {3}' -f $_.Name, $_.DisplayName, $_.State, $_.ExitCode }
