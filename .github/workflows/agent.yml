@@ -21,6 +21,27 @@ jobs:
       - uses: actions/checkout@v4
       - id: plan
         run: python3 agent.py plan
+      - id: xmodel
+        if: steps.plan.outputs.xlam == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            models
+            llama
+          key: xlam-3b-q4-llama-b13359
+      - if: steps.plan.outputs.xlam == 'true' && steps.xmodel.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          mkdir -p models llama
+          curl -sSfL --retry 3 -o models/xlam.gguf "https://huggingface.co/Salesforce/xLAM-2-3b-fc-r-gguf/resolve/main/xLAM-2-3B-fc-r-Q4_K_M.gguf"
+          curl -sSfL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b13359/llama-b13359-bin-ubuntu-x64.tar.gz | tar xz -C llama
+      - if: steps.plan.outputs.xlam == 'true'
+        continue-on-error: true
+        run: |
+          bin=$(dirname "$(find "$PWD/llama" -name llama-server -type f | head -1)")
+          LD_LIBRARY_PATH="$bin" nohup "$bin/llama-server" -m models/xlam.gguf --jinja -c 8192 -t 4 --port 8083 > xlam.log 2>&1 &
+          for i in $(seq 60); do curl -sf http://127.0.0.1:8083/health > /dev/null && exit 0; sleep 3; done
+          tail -5 xlam.log; exit 1
       - id: models
         if: steps.plan.outputs.screen == 'true'
         uses: actions/cache/restore@v4

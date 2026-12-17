@@ -342,6 +342,19 @@ def api(path, body=None):
     return http(API + path, body, {"Authorization": "Bearer " + key()})
 
 
+LLM = "http://127.0.0.1:8083"
+
+
+def xlam_plan(rid):
+    try:
+        given = api("/runner/%s/plan_input" % rid)
+        prompt = http(LLM + "/apply-template", {"messages": [{"role": "user", "content": given["prompt"]}]}, timeout=120)["prompt"]
+        body = {"raw": http(LLM + "/completion", {"prompt": prompt, "n_predict": 500, "temperature": 0, "json_schema": given["schema"], "cache_prompt": True}, timeout=600)["content"]}
+    except Exception as exc:
+        body = {"error": "%s: %s" % (type(exc).__name__, str(exc)[:80])}
+    return api("/runner/%s/plan" % rid, body)["state"]
+
+
 def more_steps(job):
     try:
         got = api("/runner/%s/replan" % job["id"], {})
@@ -381,13 +394,20 @@ def main():
     if not re.fullmatch(r"j[0-9a-f]{12}", rid):
         raise SystemExit("bad run id")
     job = api("/runner/" + rid)
-    if job["state"] not in ("approved", "dispatched", "running"):
-        raise SystemExit("job is not approved: " + job["state"])
     if sys.argv[1:] == ["plan"]:
         with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
-            fh.write("screen=%s\n" % str(screen_needed(job)).lower())
+            fh.write("screen=%s\nxlam=%s\n" % (str(screen_needed(job)).lower(), str(job["state"] == "runner_planning").lower()))
         say("steps: " + ", ".join(s["tool"] for s in job["steps"]))
         return 0
+    if job["state"] == "runner_planning":
+        state = xlam_plan(rid)
+        say("small model plan: " + state)
+        if state != "approved":
+            return 0
+        job = api("/runner/" + rid)
+        say("steps: " + ", ".join(s["tool"] for s in job["steps"]))
+    if job["state"] not in ("approved", "dispatched", "running"):
+        raise SystemExit("job is not approved: " + job["state"])
     os.environ["PC_HOST"] = job["host"]
     ok = run(job)
     api("/runner/%s/report" % rid, {"state": "done" if ok else "failed"})
