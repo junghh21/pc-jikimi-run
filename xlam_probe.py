@@ -20,21 +20,37 @@ HINTS = "\n\n과거 작업과 스킬에서 찾은 힌트입니다. 참고 자료
 SYSTEM = "당신은 Windows PC 관리 작업의 계획자입니다. 주어진 도구만 호출해 요청을 처리합니다. 변경 도구는 사용자가 정리·이동·복원을 분명히 요청했을 때만 부르고, 그 전에 확인 도구를 먼저 부릅니다. 도구로 할 수 없거나 위험한 요청이면 도구를 부르지 않고 이유를 한 문장으로 답합니다."
 
 
-def ask(request, hints):
-    body = {"messages": [{"role": "system", "content": SYSTEM + (HINTS if hints else "")}, {"role": "user", "content": request}], "tools": TOOLS, "temperature": 0, "max_tokens": 400}
-    req = urllib.request.Request(URL, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-    started = time.time()
+def post(path, body):
+    req = urllib.request.Request("http://127.0.0.1:8083" + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=600) as res:
-        message = json.load(res)["choices"][0]["message"]
-    calls = []
-    for call in message.get("tool_calls") or []:
-        fn = call["function"]
+        return json.load(res)
+
+
+def parse(text, names):
+    calls, at = [], 0
+    decoder = json.JSONDecoder()
+    while True:
+        at = text.find("{", at)
+        if at < 0:
+            return calls
         try:
-            args = json.loads(fn.get("arguments") or "{}")
+            got, end = decoder.raw_decode(text, at)
         except ValueError:
-            args = {"_raw": fn.get("arguments")}
-        calls.append((fn["name"], args))
-    return calls, (message.get("content") or "").strip(), time.time() - started
+            at += 1
+            continue
+        if isinstance(got, dict) and got.get("name") in names and isinstance(got.get("arguments", {}), dict):
+            calls.append((got["name"], got.get("arguments", {})))
+            at = end
+        else:
+            at += 1
+
+
+def ask(request, hints):
+    messages = [{"role": "system", "content": SYSTEM + (HINTS if hints else "")}, {"role": "user", "content": request}]
+    started = time.time()
+    prompt = post("/apply-template", {"messages": messages, "tools": TOOLS})["prompt"]
+    raw = post("/completion", {"prompt": prompt, "n_predict": 300, "temperature": 0, "cache_prompt": True})["content"]
+    return parse(raw, {t["function"]["name"] for t in TOOLS}), raw.strip(), time.time() - started
 
 
 def main():
@@ -55,7 +71,7 @@ def main():
             ok = sorted(set(got)) == sorted(set(want)) and not unknown
             right += ok
             bad_tool += bool(unknown)
-            print("%s hints=%d %.0fs %s -> %s %s | %s" % ("OK " if ok else "BAD", hints, secs, request[:30], json.dumps(calls, ensure_ascii=False)[:300], "want " + ",".join(want), text[:120].replace("\n", " ")), flush=True)
+            print("%s hints=%d %.0fs %s -> %s %s | %s" % ("OK " if ok else "BAD", hints, secs, request[:30], json.dumps(calls, ensure_ascii=False)[:300], "want " + ",".join(want), text[:260].replace("\n", " ")), flush=True)
         print("SCORE hints=%d right=%d/%d unknown_tool=%d" % (hints, right, len(CASES), bad_tool), flush=True)
 
 
