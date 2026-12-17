@@ -1,0 +1,31 @@
+name: xlam_probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - id: models
+        uses: actions/cache@v4
+        with:
+          path: |
+            models
+            llama
+          key: xlam-3b-q4-llama-b13359
+      - if: steps.models.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p models llama
+          curl -sSfL --retry 3 -o models/xlam.gguf "https://huggingface.co/Salesforce/xLAM-2-3b-fc-r-gguf/resolve/main/xLAM-2-3B-fc-r-Q4_K_M.gguf"
+          curl -sSfL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b13359/llama-b13359-bin-ubuntu-x64.tar.gz | tar xz -C llama
+      - run: |
+          bin=$(dirname "$(find "$PWD/llama" -name llama-server -type f | head -1)")
+          LD_LIBRARY_PATH="$bin" nohup "$bin/llama-server" -m models/xlam.gguf --jinja -c 8192 -t 4 --port 8083 > llm.log 2>&1 &
+          for i in $(seq 120); do curl -sf http://127.0.0.1:8083/health > /dev/null && break; sleep 3; done
+          curl -sf http://127.0.0.1:8083/health || { tail -30 llm.log; exit 1; }
+          python3 xlam_probe.py
+      - if: always()
+        run: grep -iE "error|warn|template|tool" llm.log | head -15
