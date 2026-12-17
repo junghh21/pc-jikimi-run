@@ -355,15 +355,24 @@ def xlam_plan(rid):
     return api("/runner/%s/plan" % rid, body)["state"]
 
 
-def more_steps(job):
+def more_steps(job, index):
     try:
-        got = api("/runner/%s/replan" % job["id"], {})
+        api("/runner/%s/replan" % job["id"], {})
+        end = time.time() + 420
+        while True:
+            time.sleep(5)
+            cur = api("/runner/" + job["id"])
+            if not cur.get("replanning"):
+                break
+            if time.time() > end:
+                raise TimeoutError("replan")
     except Exception as exc:
         say("replan skipped: %s" % type(exc).__name__)
         return []
-    if got.get("added"):
-        say("replanned: " + ", ".join(s["tool"] for s in got["steps"]))
-    return got.get("steps") or []
+    fresh = cur["steps"][index:]
+    if fresh:
+        say("replanned: " + ", ".join(s["tool"] for s in fresh))
+    return fresh
 
 
 def run(job):
@@ -385,7 +394,7 @@ def run(job):
         if not ok:
             queue = []
         if not queue:
-            queue = more_steps(job)
+            queue = more_steps(job, index)
     return good
 
 
