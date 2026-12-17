@@ -1,7 +1,9 @@
 import base64
 import json
 import os
+import glob
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -355,6 +357,44 @@ def xlam_plan(rid):
     return api("/runner/%s/plan" % rid, body)["state"]
 
 
+ADVISOR = "http://127.0.0.1:8084"
+
+
+def security_opinion(rid):
+    server = None
+    started = time.time()
+    try:
+        given = api("/runner/%s/opinion_input" % rid)
+        os.makedirs("models", exist_ok=True)
+        subprocess.run(["curl", "-sSfL", "--retry", "3", "--max-time", "480", "-o", "models/advisor.gguf", "https://huggingface.co/%s/resolve/main/%s" % (given["repo"], given["file"])], check=True)
+        binary = glob.glob(os.path.join(os.getcwd(), "llama", "**", "llama-server"), recursive=True)[0]
+        env = dict(os.environ, LD_LIBRARY_PATH=os.path.dirname(binary))
+        server = subprocess.Popen([binary, "-m", "models/advisor.gguf", "-c", "4096", "-t", "4", "--port", "8084"], env=env, stdout=open("advisor.log", "w"), stderr=subprocess.STDOUT)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(ADVISOR + "/health", timeout=3).read()
+                break
+            except (OSError, urllib.error.URLError):
+                time.sleep(3)
+        say("advisor %s ready (%.0fs)" % (given["model"], time.time() - started))
+        try:
+            text = http(ADVISOR + "/apply-template", {"messages": [{"role": "user", "content": given["prompt"]}]}, timeout=60)["prompt"]
+        except Exception:
+            text = "[INST] %s [/INST]" % given["prompt"]
+        raw = http(ADVISOR + "/completion", {"prompt": text, "n_predict": 350, "temperature": 0.2, "json_schema": given["schema"]}, timeout=600)["content"]
+        body = {"raw": raw, "secs": round(time.time() - started, 1)}
+    except Exception as exc:
+        body = {"error": "%s: %s" % (type(exc).__name__, str(exc)[:80]), "secs": round(time.time() - started, 1)}
+    finally:
+        if server:
+            server.kill()
+    try:
+        got = api("/runner/%s/opinion" % rid, body)
+        say("security opinion %s: %s (%.0fs)" % (got.get("model"), got.get("risk") or "none: " + str(got.get("error")), time.time() - started))
+    except Exception as exc:
+        say("security opinion not saved: %s" % type(exc).__name__)
+
+
 def more_steps(job, index):
     try:
         api("/runner/%s/replan" % job["id"], {})
@@ -417,6 +457,8 @@ def main():
         say("steps: " + ", ".join(s["tool"] for s in job["steps"]))
     if job["state"] not in ("approved", "dispatched", "running"):
         raise SystemExit("job is not approved: " + job["state"])
+    if job.get("advisor"):
+        security_opinion(rid)
     os.environ["PC_HOST"] = job["host"]
     ok = run(job)
     api("/runner/%s/report" % rid, {"state": "done" if ok else "failed"})

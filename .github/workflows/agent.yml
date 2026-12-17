@@ -22,14 +22,13 @@ jobs:
       - id: plan
         run: python3 agent.py plan
       - id: xmodel
-        if: steps.plan.outputs.xlam == 'true'
         uses: actions/cache@v4
         with:
           path: |
             models
             llama
           key: xlam-3b-q4-llama-b13359
-      - if: steps.plan.outputs.xlam == 'true' && steps.xmodel.outputs.cache-hit != 'true'
+      - if: steps.xmodel.outputs.cache-hit != 'true'
         continue-on-error: true
         run: |
           mkdir -p models llama
