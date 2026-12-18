@@ -209,6 +209,44 @@ $s = @(Get-CimInstance Win32_Service | Where-Object { $_.Name -like $want -or $_
 '{0} services match' -f $s.Count
 $s | Select-Object -First 20 | ForEach-Object { '{0} | {1} | {2} | start {3} | exit {4}' -f $_.Name, $_.DisplayName, $_.State, $_.StartMode, $_.ExitCode }
 """,
+    "port_owner": r"""$ErrorActionPreference = 'SilentlyContinue'
+$port = __PORT__
+$c = @(Get-NetTCPConnection -LocalPort $port -State Listen)
+'{0} listeners on tcp {1}' -f $c.Count, $port
+foreach ($x in ($c | Sort-Object LocalAddress, OwningProcess)) {
+  $pr = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f $x.OwningProcess)
+  $gp = Get-Process -Id $x.OwningProcess
+  $path = [string]$pr.ExecutablePath
+  $sig = if ($path) { Get-AuthenticodeSignature -LiteralPath $path } else { $null }
+  $par = if ($pr.ParentProcessId) { Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f $pr.ParentProcessId) } else { $null }
+  $svc = @(Get-CimInstance Win32_Service | Where-Object { $_.ProcessId -eq $x.OwningProcess } | ForEach-Object { $_.Name })
+  $cmd = ([string]$pr.CommandLine); if ($cmd.Length -gt 300) { $cmd = $cmd.Substring(0, 300) }
+  'bind {0}:{1} pid {2} name {3}' -f $x.LocalAddress, $x.LocalPort, $x.OwningProcess, $pr.Name
+  'path {0}' -f $path
+  'signature {0} | {1}' -f $sig.Status, $sig.SignerCertificate.Subject
+  'started {0:yyyy-MM-dd HH:mm}' -f $gp.StartTime
+  'parent {0} {1} | {2}' -f $pr.ParentProcessId, $par.Name, $par.ExecutablePath
+  'services {0}' -f ($svc -join ', ')
+  'cmdline {0}' -f $cmd
+  'established now: {0}' -f @(Get-NetTCPConnection -LocalPort $port -State Established).Count
+}
+$e = @(Get-NetTCPConnection -LocalPort $port -State Established | Select-Object -First 10)
+foreach ($y in $e) { 'peer {0}:{1}' -f $y.RemoteAddress, $y.RemotePort }
+$fw = @(Get-NetFirewallPortFilter -Protocol TCP | Where-Object { $_.LocalPort -eq [string]$port -or $_.LocalPort -eq 'Any' } | ForEach-Object { Get-NetFirewallRule -AssociatedNetFirewallPortFilter $_ } | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' } | Select-Object -First 8)
+foreach ($r in $fw) { 'fw allow {0} | profile {1}' -f $r.DisplayName, $r.Profile }
+try {
+  $h = [System.Net.Sockets.TcpClient]::new()
+  if ($h.ConnectAsync('127.0.0.1', $port).Wait(2000)) {
+    $st = $h.GetStream(); $st.ReadTimeout = 2500
+    $b = [Text.Encoding]::ASCII.GetBytes("HEAD / HTTP/1.0`r`nHost: localhost`r`n`r`n"); $st.Write($b, 0, $b.Length)
+    $buf = New-Object byte[] 600; $n = $st.Read($buf, 0, 600)
+    $t = [Text.Encoding]::ASCII.GetString($buf, 0, $n) -split "`r?`n"
+    foreach ($l in ($t | Select-Object -First 8)) { 'http {0}' -f $l }
+  }
+  $h.Close()
+} catch { 'http probe: no response' }
+$global:LASTEXITCODE = 0
+""",
     "event_errors": r"""$name = __NAME__
 $e = @(Get-WinEvent -FilterHashtable @{LogName='System','Application'; Level=1,2; StartTime=(Get-Date).AddHours(-__HOURS__)} -ErrorAction SilentlyContinue)
 '{0} critical or error events in the last __HOURS__ hours' -f $e.Count
@@ -409,6 +447,7 @@ def gui_route(report_name):
 def script(text, args, stamp):
     hours = max(1, min(168, int(args.get("hours", 24))))
     text = text.replace("__HOURS__", str(hours)).replace("__NAME__", quote(str(args.get("name") or "")[:60]))
+    text = text.replace("__PORT__", str(max(1, min(65535, int(args.get("port", 8080))))))
     return text.replace("__DAYS__", str(max(7, int(args.get("days", 30))))).replace("__COUNT__", str(max(1, min(10, int(args.get("count", 5)))))).replace("__STAMP__", stamp)
 
 
