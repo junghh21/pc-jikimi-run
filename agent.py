@@ -141,13 +141,28 @@ function Probe($ip, $port, $send, $ms) {
 'gateway {0}' -f $gw
 $ports = 1..65535
 $open = @()
-for ($i = 0; $i -lt $ports.Count; $i += 2000) {
-  $chunk = $ports[$i..([Math]::Min($i + 1999, $ports.Count - 1))]
-  $tries = foreach ($p in $chunk) { $c = New-Object Net.Sockets.TcpClient; [pscustomobject]@{ p = $p; c = $c; t = $c.ConnectAsync($gw, $p) } }
-  Start-Sleep -Milliseconds 700
-  $open += @($tries | Where-Object { $_.t.IsCompleted -and -not $_.t.IsFaulted -and $_.c.Connected } | ForEach-Object { $_.p })
-  $tries | ForEach-Object { $_.c.Close() }
+function Sweep($list, $size, $waitMs) {
+  $found = @(); $left = @()
+  for ($i = 0; $i -lt $list.Count; $i += $size) {
+    $chunk = $list[$i..([Math]::Min($i + $size - 1, $list.Count - 1))]
+    $tries = foreach ($p in $chunk) { $c = New-Object Net.Sockets.TcpClient; [pscustomobject]@{ p = $p; c = $c; t = $c.ConnectAsync($gw, $p) } }
+    try { [void][Threading.Tasks.Task]::WaitAll(@($tries | ForEach-Object { $_.t }), $waitMs) } catch {}
+    foreach ($x in $tries) {
+      if ($x.t.IsCompleted -and -not $x.t.IsFaulted -and $x.c.Connected) { $found += $x.p }
+      elseif (-not $x.t.IsCompleted) { $left += $x.p }
+    }
+    $tries | ForEach-Object { $_.c.Close() }
+  }
+  [pscustomobject]@{ found = $found; left = $left }
 }
+$r1 = Sweep $ports 1000 1200
+$open += $r1.found
+$r2 = Sweep @($r1.left) 100 2000
+$open += $r2.found
+$r3 = Sweep @($r2.left) 20 3000
+$open += $r3.found
+$open = @($open | Sort-Object -Unique)
+'ports not answered after three passes: {0}' -f @($r3.left).Count
 'open tcp ports on the gateway: {0}' -f ($(if ($open.Count) { $open -join ' ' } else { 'none of the ' + $ports.Count + ' checked' }))
 foreach ($p in 23, 2323, 5555, 7547, 8291, 37215, 52869) { if ($open -contains $p) { 'WARNING: gateway port {0} is a router management or often-exploited port' -f $p } }
 $crlf = [string][char]13 + [string][char]10
