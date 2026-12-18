@@ -96,6 +96,30 @@ $hf | ForEach-Object { '{0} {1:yyyy-MM-dd} {2}' -f $_.HotFixID, $_.InstalledOn, 
 if ($hf.Count) { $days = [int]((Get-Date) - $hf[0].InstalledOn).TotalDays; 'last update {0} days ago' -f $days; if ($days -gt 60) { 'WARNING: no update installed for {0} days' -f $days } }
 try { $m = Get-MpComputerStatus -ErrorAction Stop; 'Defender realtime {0}, signature age {1} days' -f $m.RealTimeProtectionEnabled, $m.AntivirusSignatureAge; if (-not $m.RealTimeProtectionEnabled) { 'WARNING: Defender real-time protection is off' } } catch { 'Defender status unavailable' }
 """,
+    "proxyware_check": r"""$ErrorActionPreference = 'SilentlyContinue'
+$rx = 'honeygain|peer2profit|packetstream|pawns|iproyal|earnapp|traffmonetizer|repocket|proxyrack|bright ?data|luminati|hola|packetshare|nodepay|gaganode|mysterium|3proxy|squid|privoxy|ccproxy|v2ray|xray|shadowsocks|tun2socks|proxifier|ngrok|\bfrp[cs]?\b'
+$apps = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -match $rx })
+$procs = @(Get-Process | Where-Object { $_.ProcessName -match $rx })
+$svcs = @(Get-CimInstance Win32_Service | Where-Object { $_.Name -match $rx -or $_.DisplayName -match $rx -or $_.PathName -match $rx })
+$tasks = @(Get-ScheduledTask | Where-Object { $_.TaskName -match $rx -or $_.TaskPath -match $rx })
+$runs = @()
+foreach ($k in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run') { $o = Get-ItemProperty $k; if ($o) { $runs += @($o.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' -and ($_.Name -match $rx -or [string]$_.Value -match $rx) }) } }
+'known proxy or bandwidth-sharing software: {0} installed, {1} running, {2} services, {3} scheduled tasks, {4} startup entries' -f $apps.Count, $procs.Count, $svcs.Count, $tasks.Count, $runs.Count
+$apps | Select-Object -First 5 | ForEach-Object { 'WARNING: installed {0} {1}' -f $_.DisplayName, $_.DisplayVersion }
+$procs | Select-Object -First 5 | ForEach-Object { 'WARNING: running {0}' -f $_.ProcessName }
+$svcs | Select-Object -First 5 | ForEach-Object { 'WARNING: service {0} ({1})' -f $_.Name, $_.State }
+$tasks | Select-Object -First 5 | ForEach-Object { 'WARNING: scheduled task {0}{1}' -f $_.TaskPath, $_.TaskName }
+$runs | Select-Object -First 5 | ForEach-Object { 'WARNING: startup entry {0}' -f $_.Name }
+$lp = @(Get-NetTCPConnection -State Listen | Where-Object { $_.LocalAddress -notin '127.0.0.1', '::1' -and $_.LocalPort -in 1080, 1081, 3128, 3129, 8080, 8118, 8888, 9050 })
+$lp | ForEach-Object { 'WARNING: proxy-style port {0} listens for outside connections ({1})' -f $_.LocalPort, (Get-Process -Id $_.OwningProcess).ProcessName }
+$est = @(Get-NetTCPConnection -State Established | Where-Object { $_.RemoteAddress -notmatch '^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|::1|fe80)' })
+'{0} outbound internet connections' -f $est.Count
+$est | Group-Object OwningProcess | Sort-Object Count -Descending | Select-Object -First 8 | ForEach-Object { '{0} {1}' -f $_.Count, (Get-Process -Id ([int]$_.Name)).ProcessName }
+$ie = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+'user proxy setting: enabled {0} server [{1}] auto-config [{2}]' -f $ie.ProxyEnable, $ie.ProxyServer, $ie.AutoConfigURL
+if ($ie.ProxyEnable -eq 1 -or $ie.AutoConfigURL) { 'WARNING: this user routes web traffic through a proxy setting' }
+'winhttp: {0}' -f ((netsh winhttp show proxy | Out-String) -replace '\s+', ' ').Trim()
+""",
     "router_check": r"""$ErrorActionPreference = 'SilentlyContinue'
 $gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).NextHop
 if (-not $gw) { 'no default gateway found' } else {
@@ -473,7 +497,7 @@ def security_opinion(rid):
             text = http(ADVISOR + "/apply-template", {"messages": [{"role": "user", "content": given["prompt"]}]}, timeout=60)["prompt"]
         except Exception:
             text = "[INST] %s [/INST]" % given["prompt"]
-        raw = http(ADVISOR + "/completion", {"prompt": text, "n_predict": 350, "temperature": 0.2, "json_schema": given["schema"]}, timeout=600)["content"]
+        raw = http(ADVISOR + "/completion", {"prompt": text, "n_predict": 520, "temperature": 0.2, "json_schema": given["schema"]}, timeout=600)["content"]
         body = {"raw": raw, "secs": round(time.time() - started, 1)}
     except Exception as exc:
         body = {"error": "%s: %s" % (type(exc).__name__, str(exc)[:80]), "secs": round(time.time() - started, 1)}
