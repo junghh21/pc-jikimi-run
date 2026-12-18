@@ -139,12 +139,12 @@ function Probe($ip, $port, $send, $ms) {
   } catch { return $null } finally { $c.Close() }
 }
 'gateway {0}' -f $gw
-$ports = @(1..10000) + @(37215, 52869)
+$ports = 1..65535
 $open = @()
-for ($i = 0; $i -lt $ports.Count; $i += 1000) {
-  $chunk = $ports[$i..([Math]::Min($i + 999, $ports.Count - 1))]
+for ($i = 0; $i -lt $ports.Count; $i += 2000) {
+  $chunk = $ports[$i..([Math]::Min($i + 1999, $ports.Count - 1))]
   $tries = foreach ($p in $chunk) { $c = New-Object Net.Sockets.TcpClient; [pscustomobject]@{ p = $p; c = $c; t = $c.ConnectAsync($gw, $p) } }
-  Start-Sleep -Milliseconds 800
+  Start-Sleep -Milliseconds 700
   $open += @($tries | Where-Object { $_.t.IsCompleted -and -not $_.t.IsFaulted -and $_.c.Connected } | ForEach-Object { $_.p })
   $tries | ForEach-Object { $_.c.Close() }
 }
