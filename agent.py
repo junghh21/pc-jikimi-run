@@ -139,30 +139,57 @@ function Probe($ip, $port, $send, $ms) {
   } catch { return $null } finally { $c.Close() }
 }
 'gateway {0}' -f $gw
-$ports = 1..65535
-$open = @()
-function Sweep($list, $size, $waitMs) {
-  $found = @(); $left = @()
-  for ($i = 0; $i -lt $list.Count; $i += $size) {
-    $chunk = $list[$i..([Math]::Min($i + $size - 1, $list.Count - 1))]
-    $tries = foreach ($p in $chunk) { $c = New-Object Net.Sockets.TcpClient; [pscustomobject]@{ p = $p; c = $c; t = $c.ConnectAsync($gw, $p) } }
-    try { [void][Threading.Tasks.Task]::WaitAll(@($tries | ForEach-Object { $_.t }), $waitMs) } catch {}
-    foreach ($x in $tries) {
-      if ($x.t.IsCompleted -and -not $x.t.IsFaulted -and $x.c.Connected) { $found += $x.p }
-      elseif (-not $x.t.IsCompleted) { $left += $x.p }
+$src = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Threading;
+public static class GwScan {
+  public static int[] Open = new int[0];
+  public static int[] Left = new int[0];
+  static int Probe(string ip, int port, int ms) {
+    using (Socket s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)) {
+      IAsyncResult ar = s.BeginConnect(ip, port, null, null);
+      if (!ar.AsyncWaitHandle.WaitOne(ms)) return 0;
+      try { s.EndConnect(ar); return 1; } catch { return -1; }
     }
-    $tries | ForEach-Object { $_.c.Close() }
   }
-  [pscustomobject]@{ found = $found; left = $left }
+  public static void Run(string ip, int[] ports, int threads, int ms, int budgetMs) {
+    List<int> open = new List<int>(); List<int> left = new List<int>();
+    Stopwatch sw = Stopwatch.StartNew(); int idx = -1; object gate = new object();
+    Thread[] th = new Thread[threads];
+    for (int t = 0; t < threads; t++) {
+      th[t] = new Thread(delegate () {
+        while (true) {
+          int k = Interlocked.Increment(ref idx);
+          if (k >= ports.Length) return;
+          int p = ports[k]; int r = 0;
+          if (sw.ElapsedMilliseconds <= budgetMs) r = Probe(ip, p, ms);
+          if (r == 1) { lock (gate) { open.Add(p); } }
+          else if (r == 0) { lock (gate) { left.Add(p); } }
+        }
+      });
+      th[t].Start();
+    }
+    foreach (Thread x in th) x.Join();
+    open.Sort(); left.Sort();
+    Open = open.ToArray(); Left = left.ToArray();
+  }
 }
-$r1 = Sweep $ports 1000 1200
-$open += $r1.found
-$r2 = Sweep @($r1.left) 100 2000
-$open += $r2.found
-$r3 = Sweep @($r2.left) 20 3000
-$open += $r3.found
-$open = @($open | Sort-Object -Unique)
-'ports not answered after three passes: {0}' -f @($r3.left).Count
+'@
+Add-Type -TypeDefinition $src
+$ports = [int[]](1..65535)
+[GwScan]::Run($gw, $ports, 500, 1000, 55000)
+$open = @([GwScan]::Open)
+$left = @([GwScan]::Left)
+'first pass: {0} ports open, {1} without an answer' -f $open.Count, $left.Count
+if ($left.Count) {
+  [GwScan]::Run($gw, [int[]]$left, 200, 2500, 20000)
+  $open = @($open + [GwScan]::Open | Sort-Object -Unique)
+  $left = @([GwScan]::Left)
+}
+'ports still without an answer after the retry (not scanned or filtered): {0}' -f $left.Count
 'open tcp ports on the gateway: {0}' -f ($(if ($open.Count) { $open -join ' ' } else { 'none of the ' + $ports.Count + ' checked' }))
 foreach ($p in 23, 2323, 5555, 7547, 8291, 37215, 52869) { if ($open -contains $p) { 'WARNING: gateway port {0} is a router management or often-exploited port' -f $p } }
 $crlf = [string][char]13 + [string][char]10
