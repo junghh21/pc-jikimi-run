@@ -97,6 +97,7 @@ if ($hf.Count) { $days = [int]((Get-Date) - $hf[0].InstalledOn).TotalDays; 'last
 try { $m = Get-MpComputerStatus -ErrorAction Stop; 'Defender realtime {0}, signature age {1} days' -f $m.RealTimeProtectionEnabled, $m.AntivirusSignatureAge; if (-not $m.RealTimeProtectionEnabled) { 'WARNING: Defender real-time protection is off' } } catch { 'Defender status unavailable' }
 """,
     "proxyware_check": r"""$ErrorActionPreference = 'SilentlyContinue'
+try {
 $rx = 'honeygain|peer2profit|packetstream|pawns|iproyal|earnapp|traffmonetizer|repocket|proxyrack|bright ?data|luminati|hola|packetshare|nodepay|gaganode|mysterium|3proxy|squid|privoxy|ccproxy|v2ray|xray|shadowsocks|tun2socks|proxifier|ngrok|\bfrp[cs]?\b'
 $apps = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -match $rx })
 $procs = @(Get-Process | Where-Object { $_.ProcessName -match $rx })
@@ -119,6 +120,8 @@ $ie = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet
 'user proxy setting: enabled {0} server [{1}] auto-config [{2}]' -f $ie.ProxyEnable, $ie.ProxyServer, $ie.AutoConfigURL
 if ($ie.ProxyEnable -eq 1 -or $ie.AutoConfigURL) { 'WARNING: this user routes web traffic through a proxy setting' }
 'winhttp: {0}' -f ((netsh winhttp show proxy | Out-String) -replace '\s+', ' ').Trim()
+} catch { 'error: ' + $_.Exception.Message + ' at line ' + $_.InvocationInfo.ScriptLineNumber }
+$global:LASTEXITCODE = 0
 """,
     "router_check": r"""$ErrorActionPreference = 'SilentlyContinue'
 $gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).NextHop
