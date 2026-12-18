@@ -119,7 +119,7 @@ $est | Group-Object OwningProcess | Sort-Object Count -Descending | Select-Objec
 $ie = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 'user proxy setting: enabled {0} server [{1}] auto-config [{2}]' -f $ie.ProxyEnable, $ie.ProxyServer, $ie.AutoConfigURL
 if ($ie.ProxyEnable -eq 1 -or $ie.AutoConfigURL) { 'WARNING: this user routes web traffic through a proxy setting' }
-'winhttp: {0}' -f ((netsh winhttp show proxy | Out-String) -replace '\s+', ' ').Trim()
+'proxy environment variables: {0}' -f ((@('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy') | ForEach-Object { $v = [Environment]::GetEnvironmentVariable($_); if ($v) { '{0}={1}' -f $_, $v } }) -join ' ')
 } catch { 'error: ' + $_.Exception.Message + ' at line ' + $_.InvocationInfo.ScriptLineNumber }
 $global:LASTEXITCODE = 0
 """,
