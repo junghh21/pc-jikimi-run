@@ -123,6 +123,102 @@ if ($ie.ProxyEnable -eq 1 -or $ie.AutoConfigURL) { 'WARNING: this user routes we
 } catch { 'error: ' + $_.Exception.Message + ' at line ' + $_.InvocationInfo.ScriptLineNumber }
 $global:LASTEXITCODE = 0
 """,
+    "backdoor_check": r"""$ErrorActionPreference = 'SilentlyContinue'
+$svcByPid = @{}
+Get-CimInstance Win32_Service | ForEach-Object { if ($_.ProcessId) { $svcByPid[[int]$_.ProcessId] = $_ } }
+function ExePath($cmd) { if ($cmd -match '^"([^"]+)"') { return $Matches[1] } elseif ($cmd -match '^(\S+?\.exe)') { return $Matches[1] } else { return $null } }
+$flags = New-Object System.Collections.ArrayList
+$listen = @()
+$groups = @(Get-NetTCPConnection -State Listen | Where-Object { $_.LocalAddress -notin '127.0.0.1', '::1' } | Group-Object OwningProcess | Select-Object -First 40)
+foreach ($g in $groups) {
+  $id = [int]$g.Name
+  $pr = Get-Process -Id $id
+  $sv = $svcByPid[$id]
+  $path = $pr.Path; $from = 'process'
+  if (-not $path -and $sv) { $path = ExePath $sv.PathName; $from = 'service ' + $sv.Name }
+  $sig = 'unreadable'
+  if ($path -and (Test-Path $path)) { $sig = [string](Get-AuthenticodeSignature $path).Status }
+  $ports = (($g.Group | ForEach-Object { $_.LocalPort } | Sort-Object -Unique) -join ',')
+  $listen += ('listener pid {0} {1} ports {2} path [{3}] from {4} signature {5}' -f $id, $pr.ProcessName, $ports, $path, $from, $sig)
+  if (-not $path -and $pr.ProcessName -notin 'System', 'wininit', 'services', 'lsass', 'smss', 'csrss') { [void]$flags.Add('listener ' + $pr.ProcessName + ' (ports ' + $ports + ') has no readable path') }
+  elseif ($sig -ne 'Valid' -and $pr.ProcessName -notin 'System', 'wininit', 'services', 'lsass', 'smss', 'csrss') { [void]$flags.Add('listener ' + $pr.ProcessName + ' (ports ' + $ports + ') signature ' + $sig) }
+  if ($path -match '\\(Users|AppData|Temp|Downloads|ProgramData)\\') { [void]$flags.Add('listener ' + $pr.ProcessName + ' runs from a user-writable path ' + $path) }
+}
+$remote = @()
+$rx = 'tvnserver|winvnc|ultravnc|anydesk|teamviewer|rustdesk|radmin|splashtop|ngrok|frpc|frps|chromoting|zerotier|tailscale|cloudflared|logmein|screenconnect|connectwise|sshd'
+Get-CimInstance Win32_Service | Where-Object { $_.Name -match $rx -or $_.PathName -match $rx } | ForEach-Object { $remote += ('remote-access service {0} state {1} start {2} path {3}' -f $_.Name, $_.State, $_.StartMode, $_.PathName); if ($_.State -eq 'Running') { [void]$flags.Add('remote-access service running: ' + $_.Name) } }
+Get-Process | Where-Object { $_.ProcessName -match $rx } | Sort-Object ProcessName -Unique | ForEach-Object { $remote += ('remote-access process {0} pid {1}' -f $_.ProcessName, $_.Id) }
+$acct = @()
+foreach ($sid in 'S-1-5-32-544', 'S-1-5-32-555', 'S-1-5-32-580') {
+  $grp = Get-LocalGroup -SID $sid
+  if ($grp) { $m = @(Get-LocalGroupMember -Group $grp.Name | ForEach-Object { $_.Name }); $acct += ('group {0}: {1}' -f $grp.Name, ($m -join ', ')); if ($sid -eq 'S-1-5-32-544' -and $m.Count -gt 2) { [void]$flags.Add('administrators group has ' + $m.Count + ' members') } }
+}
+Get-LocalUser | ForEach-Object { $acct += ('user {0} enabled {1} last logon {2} password set {3}' -f $_.Name, $_.Enabled, $_.LastLogon, $_.PasswordLastSet) }
+$ssh = @()
+$cfg = Join-Path $env:ProgramData 'ssh\sshd_config'
+$cl = Get-Content $cfg
+if ($cl) { $cl | Where-Object { $_ -match '^\s*(Port|PasswordAuthentication|PubkeyAuthentication|PermitEmptyPasswords|AllowUsers|AllowGroups|AuthorizedKeysFile|ListenAddress)\b' } | ForEach-Object { $ssh += ('sshd_config ' + $_.Trim()) } } else { $ssh += 'sshd_config not readable or not present' }
+foreach ($f in (Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'), (Join-Path $env:USERPROFILE '.ssh\authorized_keys')) {
+  $raw = Get-Content $f
+  if ($null -eq $raw) { $ssh += ($f + ': not readable or not present'); continue }
+  $keys = @($raw | Where-Object { $_ -match '^(ssh-|ecdsa-|sk-)' })
+  $ssh += ('{0}: {1} keys, modified {2}' -f $f, $keys.Count, (Get-Item $f).LastWriteTime)
+  foreach ($k in $keys) {
+    $p = $k -split '\s+', 3
+    $fp = 'unparsed'
+    try { $fp = 'SHA256:' + [Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash([Convert]::FromBase64String($p[1]))).TrimEnd('=') } catch {}
+    $ssh += ('  key {0} {1} comment [{2}]' -f $p[0], $fp, $p[2])
+  }
+  if ($keys.Count) { [void]$flags.Add($f + ' lists ' + $keys.Count + ' key(s) that can log in over ssh') }
+}
+$pers = @()
+foreach ($k in 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce') {
+  $o = Get-ItemProperty $k
+  if ($o) { $o.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object { $pers += ('run key {0} {1} = {2}' -f $k.Substring(0, 4), $_.Name, $_.Value); if ([string]$_.Value -match '\\(Users|AppData|Temp|Downloads)\\') { [void]$flags.Add('run key entry from a user-writable path: ' + $_.Name) } } }
+}
+Get-ChildItem (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'), (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\StartUp') -File | ForEach-Object { $pers += ('startup file ' + $_.FullName) }
+$tasks = @(Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\Microsoft\*' })
+$pers += ('non-Microsoft scheduled tasks: {0}' -f $tasks.Count)
+$tasks | Select-Object -First 25 | ForEach-Object { $a = $_.Actions | Select-Object -First 1; $pers += ('task {0}{1} state {2} runs {3} {4}' -f $_.TaskPath, $_.TaskName, $_.State, $a.Execute, $a.Arguments); if ("$($a.Execute) $($a.Arguments)" -match 'mshta|regsvr32|rundll32|-enc|-w(indowstyle)? hidden|\\(AppData|Temp)\\') { [void]$flags.Add('scheduled task uses a script launcher or a user-writable path: ' + $_.TaskName) } }
+Get-CimInstance Win32_Service | Where-Object { $_.StartMode -eq 'Auto' -and $_.PathName -and $_.PathName -notmatch '^"?[A-Za-z]:\\(Windows|Program Files)' } | Select-Object -First 25 | ForEach-Object { $pers += ('auto service outside Windows and Program Files: {0} path {1} as {2}' -f $_.Name, $_.PathName, $_.StartName) }
+$wf = @(Get-CimInstance -Namespace root\subscription -ClassName __EventFilter | Where-Object { $_.Name -notin 'SCM Event Log Filter', 'Win32_TimeSyncManagerFilter' })
+$wc = @(Get-CimInstance -Namespace root\subscription -ClassName __EventConsumer | Where-Object { $_.Name -notin 'SCM Event Log Consumer', 'Win32_TimeSyncManagerConsumer' })
+$wb = @(Get-CimInstance -Namespace root\subscription -ClassName __FilterToConsumerBinding | Where-Object { $_.Consumer.Name -notin 'SCM Event Log Consumer', 'Win32_TimeSyncManagerConsumer' })
+$pers += ('wmi permanent subscriptions beyond the Windows defaults: {0} filters, {1} consumers, {2} bindings' -f $wf.Count, $wc.Count, $wb.Count)
+if ($wc.Count -or $wb.Count) { [void]$flags.Add('wmi permanent event subscriptions exist: consumers [' + (($wc | ForEach-Object { $_.Name }) -join ', ') + '] bindings [' + (($wb | ForEach-Object { $_.Filter.Name + '->' + $_.Consumer.Name }) -join ', ') + ']') }
+foreach ($f in $wf) { $pers += ('wmi filter {0}: {1}' -f $f.Name, $f.Query) }
+foreach ($b in $wb) { $pers += ('wmi binding {0} -> {1}' -f $b.Filter.Name, $b.Consumer.Name) }
+foreach ($c in $wc) {
+  $t = [string]($c.CommandLineTemplate + $c.ScriptText + $c.ScriptFilename)
+  $m = [regex]::Match($t, '-[Ee]ncoded[Cc]ommand\s+(\S+)')
+  if ($m.Success) { try { $t = 'decoded: ' + [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($m.Groups[1].Value)) } catch {} }
+  $t = ($t -replace '\s+', ' ')
+  $pers += ('wmi consumer {0} {1}: {2}' -f $c.CimClass.CimClassName, $c.Name, $t.Substring(0, [Math]::Min(400, $t.Length)))
+}
+$tamper = @()
+$hosts = @(Get-Content (Join-Path $env:SystemRoot 'System32\drivers\etc\hosts') | Where-Object { $_.Trim() -and $_ -notmatch '^\W*#' -and $_ -notmatch '^\s*(127\.0\.0\.1|::1)\s+localhost\s*$' })
+$tamper += ('hosts file entries beyond localhost: {0}' -f $hosts.Count)
+$hosts | Select-Object -First 15 | ForEach-Object { $tamper += ('hosts ' + $_.Trim()) }
+if ($hosts.Count) { [void]$flags.Add('hosts file has ' + $hosts.Count + ' custom entries') }
+$mp = Get-MpPreference
+$ex = @($mp.ExclusionPath) + @($mp.ExclusionProcess) + @($mp.ExclusionExtension)
+if ($ex -match 'administrator') { $tamper += 'defender exclusions: hidden without admin rights' } else { $tamper += ('defender exclusions: {0}' -f (($ex | Where-Object { $_ }) -join '; ')); if (($ex | Where-Object { $_ }).Count) { [void]$flags.Add('defender exclusions are set') } }
+'backdoor check: {0} flags' -f $flags.Count
+$flags | ForEach-Object { 'FLAG: ' + $_ }
+'-- listening processes (path from the process, else from the service definition)'
+$listen
+'-- remote access software'
+if ($remote) { $remote } else { 'none found' }
+'-- accounts'
+$acct
+'-- ssh'
+$ssh
+'-- persistence'
+$pers
+'-- tampering'
+$tamper
+$global:LASTEXITCODE = 0
+""",
     "gateway_sweep": r"""$ErrorActionPreference = 'SilentlyContinue'
 $gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).NextHop
 if (-not $gw) { 'no default gateway found' } else {
@@ -169,7 +265,7 @@ public static class GwSweep {
 '@
 Add-Type -TypeDefinition $src
 $sw = [Diagnostics.Stopwatch]::StartNew()
-[GwSweep]::Run($gw, __START__, __END__, 300, 1000, 90000)
+[GwSweep]::Run($gw, __START__, __END__, 500, 1000, 100000)
 'gateway {0} tcp {1}-{2} swept in {3} s' -f $gw, __START__, __END__, [int]$sw.Elapsed.TotalSeconds
 'open tcp ports: {0}' -f $(if ([GwSweep]::Open.Count) { [GwSweep]::Open -join ' ' } else { 'none' })
 'ports that gave no answer (filtered or dropped): {0}' -f [GwSweep]::Silent
@@ -503,7 +599,7 @@ def script(text, args, stamp):
     text = text.replace("__HOURS__", str(hours)).replace("__NAME__", quote(str(args.get("name") or "")[:60]))
     text = text.replace("__PORT__", str(max(1, min(65535, int(args.get("port", 8080))))))
     first = max(1, min(65535, int(args.get("start", 1))))
-    last = max(first, min(65535, first + 7999, int(args.get("end", first + 1023))))
+    last = max(first, min(65535, first + 23999, int(args.get("end", first + 1023))))
     text = text.replace("__START__", str(first)).replace("__END__", str(last))
     return text.replace("__DAYS__", str(max(7, int(args.get("days", 30))))).replace("__COUNT__", str(max(1, min(10, int(args.get("count", 5)))))).replace("__STAMP__", stamp)
 
