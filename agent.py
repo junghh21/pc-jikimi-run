@@ -123,6 +123,60 @@ if ($ie.ProxyEnable -eq 1 -or $ie.AutoConfigURL) { 'WARNING: this user routes we
 } catch { 'error: ' + $_.Exception.Message + ' at line ' + $_.InvocationInfo.ScriptLineNumber }
 $global:LASTEXITCODE = 0
 """,
+    "gateway_sweep": r"""$ErrorActionPreference = 'SilentlyContinue'
+$gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).NextHop
+if (-not $gw) { 'no default gateway found' } else {
+$src = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Threading;
+public static class GwSweep {
+  public static int[] Open = new int[0];
+  public static int Silent = 0;
+  public static int Skipped = 0;
+  static int Probe(System.Net.IPAddress ip, int port, int ms) {
+    using (Socket s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)) {
+      IAsyncResult ar = s.BeginConnect(new System.Net.IPEndPoint(ip, port), null, null);
+      if (!ar.AsyncWaitHandle.WaitOne(ms)) return 0;
+      try { s.EndConnect(ar); return 1; } catch { return -1; }
+    }
+  }
+  public static void Run(string host, int from, int to, int threads, int ms, int budgetMs) {
+    System.Net.IPAddress ip = System.Net.IPAddress.Parse(host);
+    List<int> open = new List<int>(); int silent = 0; int skipped = 0;
+    Stopwatch sw = Stopwatch.StartNew(); int idx = from - 1; object gate = new object();
+    Thread[] th = new Thread[threads];
+    for (int t = 0; t < threads; t++) {
+      th[t] = new Thread(delegate () {
+        while (true) {
+          int p = Interlocked.Increment(ref idx);
+          if (p > to) return;
+          if (sw.ElapsedMilliseconds > budgetMs) { lock (gate) { skipped++; } continue; }
+          int r = Probe(ip, p, ms);
+          if (r == 1) { lock (gate) { open.Add(p); } }
+          else if (r == 0) { lock (gate) { silent++; } }
+        }
+      });
+      th[t].Start();
+    }
+    foreach (Thread x in th) x.Join();
+    open.Sort();
+    Open = open.ToArray(); Silent = silent; Skipped = skipped;
+  }
+}
+'@
+Add-Type -TypeDefinition $src
+$sw = [Diagnostics.Stopwatch]::StartNew()
+[GwSweep]::Run($gw, __START__, __END__, 300, 1000, 90000)
+'gateway {0} tcp {1}-{2} swept in {3} s' -f $gw, __START__, __END__, [int]$sw.Elapsed.TotalSeconds
+'open tcp ports: {0}' -f $(if ([GwSweep]::Open.Count) { [GwSweep]::Open -join ' ' } else { 'none' })
+'ports that gave no answer (filtered or dropped): {0}' -f [GwSweep]::Silent
+'ports skipped because the time budget ran out: {0}' -f [GwSweep]::Skipped
+}
+$global:LASTEXITCODE = 0
+""",
     "router_check": r"""$ErrorActionPreference = 'SilentlyContinue'
 $gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).NextHop
 if (-not $gw) { 'no default gateway found' } else {
@@ -139,57 +193,11 @@ function Probe($ip, $port, $send, $ms) {
   } catch { return $null } finally { $c.Close() }
 }
 'gateway {0}' -f $gw
-$src = @'
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Net.Sockets;
-using System.Threading;
-public static class GwScan {
-  public static int[] Open = new int[0];
-  public static int[] Left = new int[0];
-  static int Probe(string ip, int port, int ms) {
-    using (Socket s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)) {
-      IAsyncResult ar = s.BeginConnect(ip, port, null, null);
-      if (!ar.AsyncWaitHandle.WaitOne(ms)) return 0;
-      try { s.EndConnect(ar); return 1; } catch { return -1; }
-    }
-  }
-  public static void Run(string ip, int[] ports, int threads, int ms, int budgetMs) {
-    List<int> open = new List<int>(); List<int> left = new List<int>();
-    Stopwatch sw = Stopwatch.StartNew(); int idx = -1; object gate = new object();
-    Thread[] th = new Thread[threads];
-    for (int t = 0; t < threads; t++) {
-      th[t] = new Thread(delegate () {
-        while (true) {
-          int k = Interlocked.Increment(ref idx);
-          if (k >= ports.Length) return;
-          int p = ports[k]; int r = 0;
-          if (sw.ElapsedMilliseconds <= budgetMs) r = Probe(ip, p, ms);
-          if (r == 1) { lock (gate) { open.Add(p); } }
-          else if (r == 0) { lock (gate) { left.Add(p); } }
-        }
-      });
-      th[t].Start();
-    }
-    foreach (Thread x in th) x.Join();
-    open.Sort(); left.Sort();
-    Open = open.ToArray(); Left = left.ToArray();
-  }
-}
-'@
-Add-Type -TypeDefinition $src
-$ports = [int[]](1..65535)
-[GwScan]::Run($gw, $ports, 500, 1000, 55000)
-$open = @([GwScan]::Open)
-$left = @([GwScan]::Left)
-'first pass: {0} ports open, {1} without an answer' -f $open.Count, $left.Count
-if ($left.Count) {
-  [GwScan]::Run($gw, [int[]]$left, 200, 2500, 20000)
-  $open = @($open + [GwScan]::Open | Sort-Object -Unique)
-  $left = @([GwScan]::Left)
-}
-'ports still without an answer after the retry (not scanned or filtered): {0}' -f $left.Count
+$ports = 21,22,23,25,53,80,443,1080,1081,2323,3128,3129,5555,7547,8080,8081,8118,8291,8443,8888,9050,9090,37215,52869,5431
+$tries = foreach ($p in $ports) { $c = New-Object Net.Sockets.TcpClient; [pscustomobject]@{ p = $p; c = $c; t = $c.ConnectAsync($gw, $p) } }
+Start-Sleep -Milliseconds 1500
+$open = @($tries | Where-Object { $_.t.IsCompleted -and -not $_.t.IsFaulted -and $_.c.Connected } | ForEach-Object { $_.p })
+$tries | ForEach-Object { $_.c.Close() }
 'open tcp ports on the gateway: {0}' -f ($(if ($open.Count) { $open -join ' ' } else { 'none of the ' + $ports.Count + ' checked' }))
 foreach ($p in 23, 2323, 5555, 7547, 8291, 37215, 52869) { if ($open -contains $p) { 'WARNING: gateway port {0} is a router management or often-exploited port' -f $p } }
 $crlf = [string][char]13 + [string][char]10
@@ -494,6 +502,9 @@ def script(text, args, stamp):
     hours = max(1, min(168, int(args.get("hours", 24))))
     text = text.replace("__HOURS__", str(hours)).replace("__NAME__", quote(str(args.get("name") or "")[:60]))
     text = text.replace("__PORT__", str(max(1, min(65535, int(args.get("port", 8080))))))
+    first = max(1, min(65535, int(args.get("start", 1))))
+    last = max(first, min(65535, first + 7999, int(args.get("end", first + 1023))))
+    text = text.replace("__START__", str(first)).replace("__END__", str(last))
     return text.replace("__DAYS__", str(max(7, int(args.get("days", 30))))).replace("__COUNT__", str(max(1, min(10, int(args.get("count", 5)))))).replace("__STAMP__", stamp)
 
 
