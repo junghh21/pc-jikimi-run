@@ -264,10 +264,16 @@ public static class GwSweep {
 }
 '@
 Add-Type -TypeDefinition $src
+$canary = @()
+foreach ($c in 53, 80, 443, 5431, 8080, 8443) { if ($c -ge __START__ -and $c -le __END__) { [GwSweep]::Run($gw, $c, $c, 1, 2500, 5000); if ([GwSweep]::Open.Count) { $canary += $c } } }
 $sw = [Diagnostics.Stopwatch]::StartNew()
-[GwSweep]::Run($gw, __START__, __END__, 500, 1000, 100000)
+[GwSweep]::Run($gw, __START__, __END__, 250, 1000, 150000)
 'gateway {0} tcp {1}-{2} swept in {3} s' -f $gw, __START__, __END__, [int]$sw.Elapsed.TotalSeconds
-'open tcp ports: {0}' -f $(if ([GwSweep]::Open.Count) { [GwSweep]::Open -join ' ' } else { 'none' })
+$found = @([GwSweep]::Open)
+'open tcp ports: {0}' -f $(if ($found.Count) { $found -join ' ' } else { 'none' })
+$missed = @($canary | Where-Object { $found -notcontains $_ })
+'canary ports open just before the sweep in this range: {0}; missed by the sweep: {1}' -f $(if ($canary.Count) { $canary -join ' ' } else { 'none' }), $(if ($missed.Count) { $missed -join ' ' } else { 'none' })
+if ($missed.Count) { 'WARNING: the sweep missed ports that were open a moment ago, so the gateway drops connection attempts under load; treat no answer as unknown, not closed, and rerun this range with a smaller span' }
 'ports that gave no answer (filtered or dropped): {0}' -f [GwSweep]::Silent
 'ports skipped because the time budget ran out: {0}' -f [GwSweep]::Skipped
 }
