@@ -10,8 +10,8 @@ BASE = "http://127.0.0.1:8083"
 ROUNDS = 10
 
 
-def tool(name, desc, **args):
-    return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
+def tool(tool_name, desc, **args):
+    return {"type": "function", "function": {"name": tool_name, "description": desc, "parameters": {
         "type": "object", "properties": {k: {"type": v} for k, v in args.items()}, "required": list(args)}}}
 
 
