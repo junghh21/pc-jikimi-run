@@ -124,6 +124,9 @@ if ($ie.ProxyEnable -eq 1 -or $ie.AutoConfigURL) { 'WARNING: this user routes we
 $global:LASTEXITCODE = 0
 """,
     "backdoor_check": r"""$ErrorActionPreference = 'SilentlyContinue'
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$sigs = @{}
+function SigOf($file) { if (-not $sigs.ContainsKey($file)) { $sigs[$file] = [string](Get-AuthenticodeSignature $file).Status }; return $sigs[$file] }
 $svcByPid = @{}
 Get-CimInstance Win32_Service | ForEach-Object { if ($_.ProcessId) { $svcByPid[[int]$_.ProcessId] = $_ } }
 function ExePath($cmd) { if ($cmd -match '^"([^"]+)"') { return $Matches[1] } elseif ($cmd -match '^(\S+?\.exe)') { return $Matches[1] } else { return $null } }
@@ -137,9 +140,9 @@ foreach ($g in $groups) {
   $path = $pr.Path; $from = 'process'
   if (-not $path -and $sv) { $path = ExePath $sv.PathName; $from = 'service ' + $sv.Name }
   $sig = 'unreadable'
-  if ($path -and (Test-Path $path)) { $sig = [string](Get-AuthenticodeSignature $path).Status }
+  if ($path -and (Test-Path $path)) { $sig = SigOf $path }
   $ports = (($g.Group | ForEach-Object { $_.LocalPort } | Sort-Object -Unique) -join ',')
-  $listen += ('listener pid {0} {1} ports {2} path [{3}] from {4} signature {5}' -f $id, $pr.ProcessName, $ports, $path, $from, $sig)
+  $listen += ('L {0} {1} {2} [{3}]' -f $ports, $pr.ProcessName, $sig, $path)
   if (-not $path -and $pr.ProcessName -notin 'System', 'wininit', 'services', 'lsass', 'smss', 'csrss') { [void]$flags.Add('listener ' + $pr.ProcessName + ' (ports ' + $ports + ') has no readable path') }
   elseif ($sig -ne 'Valid' -and $pr.ProcessName -notin 'System', 'wininit', 'services', 'lsass', 'smss', 'csrss') { [void]$flags.Add('listener ' + $pr.ProcessName + ' (ports ' + $ports + ') signature ' + $sig) }
   if ($path -match '\\(Users|AppData|Temp|Downloads|ProgramData)\\') { [void]$flags.Add('listener ' + $pr.ProcessName + ' runs from a user-writable path ' + $path) }
@@ -205,7 +208,8 @@ $ex = @($mp.ExclusionPath) + @($mp.ExclusionProcess) + @($mp.ExclusionExtension)
 if ($ex -match 'administrator') { $tamper += 'defender exclusions: hidden without admin rights' } else { $tamper += ('defender exclusions: {0}' -f (($ex | Where-Object { $_ }) -join '; ')); if (($ex | Where-Object { $_ }).Count) { [void]$flags.Add('defender exclusions are set') } }
 'backdoor check: {0} flags' -f $flags.Count
 $flags | ForEach-Object { 'FLAG: ' + $_ }
-'-- listening processes (path from the process, else from the service definition)'
+'took {0} s' -f [int]$clock.Elapsed.TotalSeconds
+'-- listening processes: L ports name signature [path from the process, else from the service definition]'
 $listen
 '-- remote access software'
 if ($remote) { $remote } else { 'none found' }
@@ -267,7 +271,7 @@ Add-Type -TypeDefinition $src
 $canary = @()
 foreach ($c in 53, 80, 443, 5431, 8080, 8443) { if ($c -ge __START__ -and $c -le __END__) { [GwSweep]::Run($gw, $c, $c, 1, 2500, 5000); if ([GwSweep]::Open.Count) { $canary += $c } } }
 $sw = [Diagnostics.Stopwatch]::StartNew()
-[GwSweep]::Run($gw, __START__, __END__, 250, 1000, 150000)
+[GwSweep]::Run($gw, __START__, __END__, 250, 1000, 80000)
 'gateway {0} tcp {1}-{2} swept in {3} s' -f $gw, __START__, __END__, [int]$sw.Elapsed.TotalSeconds
 $found = @([GwSweep]::Open)
 'open tcp ports: {0}' -f $(if ($found.Count) { $found -join ' ' } else { 'none' })
@@ -605,7 +609,7 @@ def script(text, args, stamp):
     text = text.replace("__HOURS__", str(hours)).replace("__NAME__", quote(str(args.get("name") or "")[:60]))
     text = text.replace("__PORT__", str(max(1, min(65535, int(args.get("port", 8080))))))
     first = max(1, min(65535, int(args.get("start", 1))))
-    last = max(first, min(65535, first + 23999, int(args.get("end", first + 1023))))
+    last = max(first, min(65535, first + 10999, int(args.get("end", first + 1023))))
     text = text.replace("__START__", str(first)).replace("__END__", str(last))
     return text.replace("__DAYS__", str(max(7, int(args.get("days", 30))))).replace("__COUNT__", str(max(1, min(10, int(args.get("count", 5)))))).replace("__STAMP__", stamp)
 
@@ -744,7 +748,7 @@ def run(job):
             ok, text = False, "%s: %s" % (type(exc).__name__, str(exc)[:600])
         secs = round(time.time() - started, 1)
         done.append((step["tool"], text))
-        api("/runner/%s/report" % job["id"], {"tool": step["tool"], "ok": ok, "text": text[:4000], "secs": secs})
+        api("/runner/%s/report" % job["id"], {"tool": step["tool"], "ok": ok, "text": text[:12000], "secs": secs})
         say("step %d %s %s (%.0fs)" % (index, step["tool"], "ok" if ok else "failed", secs))
         index += 1
         good = ok
