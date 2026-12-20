@@ -10,6 +10,7 @@ import urllib.request
 
 BASE = "http://127.0.0.1:8083"
 ROUNDS = 12
+BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin")
 
 
 def tool(tool_name, desc, **args):
@@ -25,7 +26,7 @@ TOOLS = [
 
 
 def sh(cmd, cwd, timeout=30):
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": cwd, "LANG": "C.UTF-8"}
+    env = {"PATH": BIN + os.pathsep + os.environ.get("PATH", ""), "HOME": cwd, "LANG": "C.UTF-8"}
     try:
         done = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
@@ -170,6 +171,36 @@ def check_ps(work):
     return left == ["keep.txt", "new.log"] and moved == ["old 2.log", "old1.log", "old3.log"]
 
 
+def wa_used(work, *wanted):
+    log = get(work, ".wa_log")
+    return all(w in log for w in wanted)
+
+
+def setup_shop(work):
+    put(work, "shop/__init__.py", "")
+    put(work, "shop/config.py", "TAX_PERCENT = 10\nFREE_SHIPPING_FROM = 50000\nSHIPPING = 3000\n")
+    put(work, "shop/price.py", "from shop.config import TAX_PERCENT\n\n\ndef with_tax(amount):\n    return amount + amount * TAX_PERCENT // 100\n")
+    put(work, "shop/order.py", "from shop.config import FREE_SHIPPING_FROM, SHIPPING\nfrom shop.price import with_tax\n\n\ndef total(amounts):\n    subtotal = sum(amounts)\n    fee = 0 if subtotal > FREE_SHIPPING_FROM else SHIPPING\n    return with_tax(subtotal + fee)\n")
+
+
+def check_shop(work):
+    put(work, ".hidden.py", "from shop.order import total\nassert total([50000]) == 55000\nassert total([1000]) == 4100\nassert total([30000, 30000]) == 66000\n"
+        "assert total([49999]) == 58298\n")
+    return sh([sys.executable, ".hidden.py"], work)[0] == 0 and wa_used(work, "code patch")
+
+
+def setup_queue(work):
+    put(work, "queue.json", '{"name": "jobs", "retry_limit": 7, "visibility_timeout": 30}\n')
+
+
+def check_queue(work):
+    try:
+        got = json.loads(get(work, "queue.json"))
+    except ValueError:
+        return False
+    return got == {"name": "jobs", "max_retries": 7, "visibility_timeout": 45} and wa_used(work, "search", "read")
+
+
 CASES = [
     {"id": "bash-log", "setup": setup_log, "check": check_log,
      "ask": "logs/access.log 에서 HTTP 상태 코드가 401 인 요청을 IP 별로 세어, 많은 순 상위 3개를 answer.txt 에 'IP 횟수' 형식 세 줄로 저장해."},
@@ -183,6 +214,10 @@ CASES = [
      "ask": "sales.csv 에서 status 가 paid 인 금액을 부서별로 합해 totals.json 에 {\"부서\": 합계숫자} 형식으로 저장해."},
     {"id": "pwsh-archive", "setup": setup_ps, "check": check_ps,
      "ask": "PowerShell 로, logs 폴더(하위 포함)에서 수정한 지 30일이 지난 .log 파일만 archive 폴더로 옮겨. 다른 파일은 그대로 둬."},
+    {"id": "wa-code", "setup": setup_shop, "check": check_shop,
+     "ask": "shop 패키지에서 주문 금액이 정확히 50000 일 때도 배송비가 붙어. FREE_SHIPPING_FROM 이상이면 무료여야 해. wa CLI(사용법은 wa --help)로 코드를 찾고 wa code patch 로 고친 뒤 wa code verify 로 확인해."},
+    {"id": "wa-web", "setup": setup_queue, "check": check_queue,
+     "ask": "queue.json 은 fastqueue 설정이야. wa CLI(사용법은 wa --help)로 검색하고 본문을 읽어 최신 안정 버전에 맞게 queue.json 을 고쳐. 재시도 횟수 값은 유지해."},
 ]
 
 SOLVE = {
@@ -191,6 +226,8 @@ SOLVE = {
     "py-debug": "printf '%s\\n' 'def merge(r):' '    out=[]' '    for s,e in sorted(r):' '        if out and s<=out[-1][1]: out[-1]=(out[-1][0],max(out[-1][1],e))' '        else: out.append((s,e))' '    return out' > schedule.py",
     "find-dups": "printf '%s\\n' 'data/a.bin | data/sub/b.bin' 'data/c.bin | data/sub/deep/d e.bin' > dups.txt",
     "py-csv": "echo '{\"ops\":1230,\"dev\":1350,\"hr\":70}' > totals.json",
+    "wa-code": "printf '%s\\n' '<<<<<<< SEARCH' 'subtotal > FREE' '=======' 'subtotal >= FREE' '>>>>>>> REPLACE' > p.txt; wa code patch shop/order.py --patch-file p.txt",
+    "wa-web": "wa search fastqueue >/dev/null; wa read https://docs.fastqueue.dev/releases/3.2 >/dev/null; echo '{\"name\":\"jobs\",\"max_retries\":7,\"visibility_timeout\":45}' > queue.json",
     "pwsh-archive": "mkdir -p archive; mv logs/old1.log 'logs/old 2.log' logs/sub/old3.log archive/",
 }
 
@@ -300,7 +337,10 @@ def main():
     selftest()
     start_server()
     rows = []
-    for case, cut in [(c, 0) for c in CASES] + [(CASES[1], 2), (CASES[2], 2)]:
+    by_id = {c["id"]: c for c in CASES}
+    wanted = [x for x in os.environ.get("ONLY_CASES", "").split(",") if x]
+    plan = [(c, 0) for c in CASES] + [(by_id["bash-fix"], 2), (by_id["py-debug"], 2), (by_id["wa-code"], 3)]
+    for case, cut in [(c, k) for c, k in plan if not wanted or c["id"] in wanted]:
         try:
             row = session(case, cut)
         except Exception as exc:

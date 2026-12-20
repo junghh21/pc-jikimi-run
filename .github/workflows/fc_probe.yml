@@ -5,6 +5,9 @@ on:
       models:
         type: string
         default: ''
+      cases:
+        type: string
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -23,6 +26,7 @@ jobs:
       - env:
           ONLY: ${{ inputs.models }}
           LABEL: ${{ matrix.label }}
+          ONLY_CASES: ${{ inputs.cases }}
         run: |
           [ -z "$ONLY" ] || [[ ",$ONLY," == *",$LABEL,"* ]] || exit 0
           case "$LABEL" in
@@ -36,7 +40,8 @@ jobs:
             qwen3.5-4b-3dcoder) url=ccore/Qwen3.5-4B-GLB-3D-Coder/resolve/main/Qwen3.5-4B-GLB-3D-Coder-Q4_K_M.gguf ;;
             qwen3.5-9b) url=unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf ;;
           esac
-          mkdir -p models llama
+          mkdir -p models llama bin
+          install -m 755 fake_wa.py bin/wa
           curl -sSfL --retry 3 -o models/m.gguf "https://huggingface.co/$url"
           curl -sSfL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b13359/llama-b13359-bin-ubuntu-x64.tar.gz | tar xz -C llama
           bin=$(dirname "$(find "$PWD/llama" -name llama-server -type f | head -1)")
