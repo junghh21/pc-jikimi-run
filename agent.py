@@ -534,6 +534,106 @@ $e | Group-Object ProviderName, Id | Sort-Object Count -Descending | Select-Obje
 """,
 }
 
+LOOKUPS["yara_scan"] = r"""$ErrorActionPreference = 'SilentlyContinue'
+$tools = Join-Path $env:USERPROFILE '.jikimi\tools'
+$yr = Join-Path $tools 'yara-x\yr.exe'
+$rules = Join-Path $tools 'yara-forge\packages\core\yara-rules-core.yar'
+$want = __NAME__
+if (-not $want) { $want = 'downloads' }
+$map = @{ downloads = Join-Path $env:USERPROFILE 'Downloads'; desktop = Join-Path $env:USERPROFILE 'Desktop'; temp = $env:TEMP; startup = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup' }
+if (-not (Test-Path $yr) -or -not (Test-Path $rules)) { 'yr or the rule file is not installed under ' + $tools }
+elseif (-not $map.ContainsKey($want)) { 'unknown target {0}: use downloads, desktop, temp or startup' -f $want }
+else {
+$dir = $map[$want]
+$old = [Console]::OutputEncoding; [Console]::OutputEncoding = [Text.Encoding]::UTF8
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$out = @(& $yr scan -r -o ndjson -w --skip-larger=20000000 --timeout=80 $rules $dir 2>&1)
+$rows = @($out | ForEach-Object { if ("$_".StartsWith('{')) { "$_" | ConvertFrom-Json } } | Where-Object { $_.rules })
+'yara-x scan of {0} ({1}), YARA-Forge core rules, files over 20 MB skipped, {2}s' -f $want, $dir, [int]$clock.Elapsed.TotalSeconds
+'{0} files matched' -f $rows.Count
+$rows | Select-Object -First 25 | ForEach-Object { 'WARNING: {0} matched {1}' -f $_.path, (($_.rules | ForEach-Object { $_.identifier }) -join ', ') }
+$out | Where-Object { "$_" -match '^error|timeout' } | Select-Object -First 3 | ForEach-Object { 'error: ' + "$_" }
+[Console]::OutputEncoding = $old
+}
+$global:LASTEXITCODE = 0
+"""
+
+LOOKUPS["hayabusa_hunt"] = r"""$ErrorActionPreference = 'SilentlyContinue'
+$tools = Join-Path $env:USERPROFILE '.jikimi\tools'
+Get-ChildItem $env:TEMP -Directory -Filter 'jikimi-evtx-*' | Where-Object { $_.CreationTime -lt (Get-Date).AddMinutes(-10) } | Remove-Item -Recurse -Force
+$work = Join-Path $env:TEMP ('jikimi-evtx-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Force $work | Out-Null
+$ms = [long]__HOURS__ * 3600000
+$read = @(); $denied = @()
+foreach ($c in 'Security', 'System', 'Application', 'Microsoft-Windows-PowerShell/Operational', 'Microsoft-Windows-Windows Defender/Operational', 'Microsoft-Windows-TaskScheduler/Operational', 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational', 'Microsoft-Windows-Sysmon/Operational') {
+  $f = Join-Path $work (($c -replace '[^A-Za-z]', '_') + '.evtx')
+  wevtutil epl $c $f "/q:*[System[TimeCreated[timediff(@SystemTime) <= $ms]]]" 2>$null
+  if ($LASTEXITCODE -eq 0 -and (Test-Path $f)) { $read += $c } else { $denied += $c }
+}
+'event logs of the last __HOURS__ h: read {0}; not readable or absent: {1}' -f ($read -join ', '), ($(if ($denied) { $denied -join ', ' } else { 'none' }))
+if ($denied -contains 'Security') { 'WARNING: the Security log needs administrator rights and was not analysed, so no detection there does not mean clean' }
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$old = [Console]::OutputEncoding; [Console]::OutputEncoding = [Text.Encoding]::UTF8
+$dir = Join-Path $tools 'hayabusa'
+$exe = Get-ChildItem $dir -Filter 'hayabusa*.exe' | Select-Object -First 1
+if (-not $exe) { 'hayabusa is not installed under ' + $dir } else {
+$out = Join-Path $work 'timeline.jsonl'
+Push-Location $dir
+$log = @(& $exe.FullName dfir-timeline -d $work -t jsonl -o $out -w -q -K -N -C -Q -m low 2>&1)
+Pop-Location
+if (-not (Test-Path $out)) { 'hayabusa wrote no output'; $log | Select-Object -Last 5 | ForEach-Object { "$_" } } else {
+$rows = @(Get-Content $out -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json })
+'hayabusa: {0} detections of level low and above, {1}s' -f $rows.Count, [int]$clock.Elapsed.TotalSeconds
+$rank = @{ emer = 6; crit = 5; high = 4; med = 3; low = 2; info = 1 }
+$rows | Group-Object Level, RuleTitle | Sort-Object @{ e = { $rank[[string]$_.Group[0].Level] }; Descending = $true }, @{ e = 'Count'; Descending = $true } | Select-Object -First 25 | ForEach-Object {
+  $g = $_.Group[-1]
+  $mark = if ($rank[[string]$g.Level] -ge 4) { 'WARNING: ' } else { '' }
+  '{0}{1} {2}x {3} (last {4}, {5})' -f $mark, $g.Level, $_.Count, $g.RuleTitle, $g.Timestamp, $g.Channel
+}
+}
+}
+[Console]::OutputEncoding = $old
+Remove-Item -LiteralPath $work -Recurse -Force
+$global:LASTEXITCODE = 0
+"""
+
+LOOKUPS["chainsaw_hunt"] = r"""$ErrorActionPreference = 'SilentlyContinue'
+$tools = Join-Path $env:USERPROFILE '.jikimi\tools'
+Get-ChildItem $env:TEMP -Directory -Filter 'jikimi-evtx-*' | Where-Object { $_.CreationTime -lt (Get-Date).AddMinutes(-10) } | Remove-Item -Recurse -Force
+$work = Join-Path $env:TEMP ('jikimi-evtx-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Force $work | Out-Null
+$ms = [long]__HOURS__ * 3600000
+$read = @(); $denied = @()
+foreach ($c in 'Security', 'System', 'Application', 'Microsoft-Windows-PowerShell/Operational', 'Microsoft-Windows-Windows Defender/Operational', 'Microsoft-Windows-TaskScheduler/Operational', 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational', 'Microsoft-Windows-Sysmon/Operational') {
+  $f = Join-Path $work (($c -replace '[^A-Za-z]', '_') + '.evtx')
+  wevtutil epl $c $f "/q:*[System[TimeCreated[timediff(@SystemTime) <= $ms]]]" 2>$null
+  if ($LASTEXITCODE -eq 0 -and (Test-Path $f)) { $read += $c } else { $denied += $c }
+}
+'event logs of the last __HOURS__ h: read {0}; not readable or absent: {1}' -f ($read -join ', '), ($(if ($denied) { $denied -join ', ' } else { 'none' }))
+if ($denied -contains 'Security') { 'WARNING: the Security log needs administrator rights and was not analysed, so no detection there does not mean clean' }
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$old = [Console]::OutputEncoding; [Console]::OutputEncoding = [Text.Encoding]::UTF8
+$dir = Join-Path $tools 'chainsaw\chainsaw'
+$exe = Join-Path $dir 'chainsaw_x86_64-pc-windows-msvc.exe'
+if (-not (Test-Path $exe)) { 'chainsaw is not installed under ' + $dir } else {
+$out = Join-Path $work 'hunt.json'
+$log = @(& $exe hunt $work -s (Join-Path $dir 'sigma\rules') --mapping (Join-Path $dir 'mappings\sigma-event-logs-all.yml') -r (Join-Path $dir 'rules') --level critical --level high --level medium --skip-errors --json -o $out 2>&1)
+if (-not (Test-Path $out)) { 'chainsaw wrote no output'; $log | Select-Object -Last 5 | ForEach-Object { "$_" } } else {
+$rows = @(Get-Content $out -Raw -Encoding UTF8 | ConvertFrom-Json | ForEach-Object { $_ })
+'chainsaw: {0} detections of level medium and above, {1}s' -f $rows.Count, [int]$clock.Elapsed.TotalSeconds
+$rank = @{ critical = 5; high = 4; medium = 3; low = 2; info = 1 }
+$rows | Group-Object level, name | Sort-Object @{ e = { $rank[[string]$_.Group[0].level] }; Descending = $true }, @{ e = 'Count'; Descending = $true } | Select-Object -First 25 | ForEach-Object {
+  $g = $_.Group[-1]
+  $mark = if ($rank[[string]$g.level] -ge 4) { 'WARNING: ' } else { '' }
+  '{0}{1} {2}x {3} (last {4})' -f $mark, $g.level, $_.Count, $g.name, $g.timestamp
+}
+}
+}
+[Console]::OutputEncoding = $old
+Remove-Item -LiteralPath $work -Recurse -Force
+$global:LASTEXITCODE = 0
+"""
+
 NATIVE = r"""$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @'
