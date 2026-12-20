@@ -184,7 +184,7 @@ def setup_shop(work):
 
 
 def check_shop(work):
-    put(work, ".hidden.py", "from shop.order import total\nassert total([50000]) == 55000\nassert total([1000]) == 4100\nassert total([30000, 30000]) == 66000\n"
+    put(work, ".hidden.py", "from shop.order import total\nassert total([50000]) == 55000\nassert total([1000]) == 4400\nassert total([30000, 30000]) == 66000\n"
         "assert total([49999]) == 58298\n")
     return sh([sys.executable, ".hidden.py"], work)[0] == 0 and wa_used(work, "code patch")
 
