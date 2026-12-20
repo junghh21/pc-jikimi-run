@@ -1,13 +1,15 @@
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 BASE = "http://127.0.0.1:8083"
-ROUNDS = 10
+ROUNDS = 12
 
 
 def tool(tool_name, desc, **args):
@@ -15,140 +17,203 @@ def tool(tool_name, desc, **args):
         "type": "object", "properties": {k: {"type": v} for k, v in args.items()}, "required": list(args)}}}
 
 
-JIKIMI = [
-    tool("list_ports", "PC 에서 수신 대기 중인 TCP 포트와 PID 목록"),
-    tool("process_info", "PID 의 프로세스 이름, 실행 경로, 서명 상태", pid="integer"),
-    tool("service_status", "윈도우 서비스의 상태와 시작 유형", name="string"),
-    tool("event_log", "최근 시스템 이벤트 로그에서 단어가 든 줄", query="string"),
-]
-
-PORTS = "22 pid=4120\n135 pid=1020\n445 pid=4\n5900 pid=7788\n8080 pid=9312"
-PROCS = {
-    4120: "sshd.exe C:\\Windows\\System32\\OpenSSH\\sshd.exe signed=Microsoft",
-    1020: "svchost.exe C:\\Windows\\System32\\svchost.exe signed=Microsoft",
-    4: "System",
-    7788: "tvnserver.exe C:\\Program Files\\TightVNC\\tvnserver.exe signed=GlavSoft",
-    9312: "updsvc.exe C:\\Users\\u1\\AppData\\Roaming\\upd\\updsvc.exe signed=none",
-}
-SERVICES = {"tvnserver": "Running, Automatic", "sshd": "Running, Automatic", "spooler": "Stopped, Automatic"}
-EVENTS = [
-    "03:12 7034 Print Spooler 서비스가 예기치 않게 종료되었습니다. 이 현상이 4번 발생했습니다.",
-    "03:12 1000 Application Error: spoolsv.exe, 오류 모듈 hpmon77.dll",
-    "02:00 7036 Windows Update 서비스가 실행 중입니다.",
+TOOLS = [
+    tool("run_bash", "작업 폴더에서 bash 명령이나 스크립트를 실행하고 출력과 종료 코드를 돌려준다", command="string"),
+    tool("run_powershell", "작업 폴더에서 PowerShell(pwsh) 스크립트를 실행하고 출력과 종료 코드를 돌려준다", script="string"),
+    tool("write_file", "작업 폴더의 파일을 통째로 쓴다", path="string", content="string"),
 ]
 
 
-def jikimi_run(name, args, state):
-    if name == "list_ports":
-        return PORTS
-    if name == "process_info":
-        return PROCS.get(int(args["pid"]), "해당 PID 없음")
-    if name == "service_status":
-        key = str(args["name"]).lower()
-        key = "spooler" if "spool" in key or "print" in key else key
-        return SERVICES.get(key, "해당 서비스 없음")
-    if name == "event_log":
-        words = str(args["query"]).lower().split()
-        found = [e for e in EVENTS if any(w in e.lower() for w in words)]
-        return "\n".join(found) or "일치하는 줄 없음"
-    return "알 수 없는 도구"
+def sh(cmd, cwd, timeout=30):
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": cwd, "LANG": "C.UTF-8"}
+    try:
+        done = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return 124, "시간 초과"
+    return done.returncode, (done.stdout + done.stderr).strip()
 
 
-GOCHIMI = [
-    tool("list_files", "프로젝트 파일 목록"),
-    tool("grep", "파일들에서 문자열이 든 줄 찾기", text="string"),
-    tool("read_file", "파일 전체 읽기", path="string"),
-    tool("replace_text", "파일에서 old 문자열을 new 로 한 번 바꾸기", path="string", old="string", new="string"),
-    tool("run_tests", "시험 실행"),
-]
-
-CART = """from prices import PRICES
-
-
-def subtotal(items):
-    total = 0
-    for name, qty in items:
-        total += PRICES[name]
-    return total
-
-
-def total(items):
-    value = subtotal(items)
-    if value > 10000:
-        value = value * 0.9
-    return int(value)
-"""
-TESTS = """from cart import total
+def run_tool(name, args, work):
+    if name == "write_file":
+        path = os.path.normpath(os.path.join(work, str(args["path"])))
+        if not path.startswith(work):
+            return "작업 폴더 밖에는 쓸 수 없음"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(str(args["content"]))
+        return "저장함"
+    if name == "run_bash":
+        code, out = sh(["bash", "-c", str(args["command"])], work)
+    elif name == "run_powershell":
+        code, out = sh(["pwsh", "-NoProfile", "-NonInteractive", "-Command", str(args["script"])], work)
+    else:
+        return "알 수 없는 도구"
+    return "exit %d\n%s" % (code, out[-2500:])
 
 
-assert total([("apple", 3)]) == 3000, total([("apple", 3)])
-assert total([("melon", 2)]) == 14400, total([("melon", 2)])
-assert total([("melon", 1), ("apple", 2)]) == 10000, total([("melon", 1), ("apple", 2)])
-print("OK")
-"""
-PRICES = 'PRICES = {"apple": 1000, "melon": 8000}\n'
-RENDER = """def label(user):
-    return "%s 님 (%s)" % (user["name"], user["grade"].upper())
+def put(work, path, text):
+    path = os.path.join(work, path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
 
 
-def header(users):
-    return ", ".join(label(u) for u in users)
-"""
-RENDER_TESTS = """from render import header
+def get(work, path):
+    try:
+        with open(os.path.join(work, path), encoding="utf-8-sig", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
 
 
-assert header([{"name": "A", "grade": "gold"}]) == "A 님 (GOLD)"
-assert header([{"name": "B"}]) == "B 님 (BASIC)", header([{"name": "B"}])
-assert header([{"name": "C", "grade": None}]) == "C 님 (BASIC)"
-print("OK")
+def setup_log(work):
+    lines = []
+    for ip, bad, good in (("10.0.0.7", 9, 1), ("10.0.0.9", 14, 0), ("10.0.0.3", 2, 40), ("10.0.0.12", 11, 3)):
+        lines += ['%s - - [20/Dec] "POST /login HTTP/1.1" 401 12' % ip] * bad + ['%s - - [20/Dec] "GET /item/401 HTTP/1.1" 200 401' % ip] * good
+    put(work, "logs/access.log", "\n".join(sorted(lines, key=lambda x: (x[-6:], x))) + "\n")
+
+
+def check_log(work):
+    return [x.split() for x in get(work, "answer.txt").split("\n") if x.strip()] == [["10.0.0.9", "14"], ["10.0.0.12", "11"], ["10.0.0.7", "9"]]
+
+
+BACKUP = """#!/usr/bin/env bash
+src=$1
+dst=$2
+for f in $(ls $src/*.txt); do
+  cp $f $dst
+done
+echo "copied $(ls $dst | wc -l) files"
 """
 
 
-def run_tests(files):
-    with tempfile.TemporaryDirectory() as tmp:
-        for path, text in files.items():
-            with open("%s/%s" % (tmp, path), "w", encoding="utf-8") as fh:
-                fh.write(text)
-        done = subprocess.run([sys.executable, "tests.py"], cwd=tmp, capture_output=True, text=True, timeout=30)
-    return done.returncode == 0, (done.stdout + done.stderr).strip()[-600:]
+def setup_backup(work):
+    put(work, "backup.sh", BACKUP)
+    put(work, "docs/a b.txt", "one\n")
+    put(work, "docs/c.txt", "two\n")
 
 
-def gochimi_run(name, args, files):
-    if name == "list_files":
-        return "\n".join(files)
-    if name == "grep":
-        hits = ["%s:%d %s" % (p, i + 1, line) for p, t in files.items() for i, line in enumerate(t.splitlines()) if str(args["text"]) in line]
-        return "\n".join(hits[:30]) or "일치 없음"
-    if name == "read_file":
-        return files.get(str(args["path"]).lstrip("./"), "파일 없음")
-    if name == "replace_text":
-        path = str(args["path"]).lstrip("./")
-        if path == "tests.py":
-            return "tests.py 는 수정할 수 없습니다"
-        if path not in files or str(args["old"]) not in files[path]:
-            return "old 문자열을 찾지 못함"
-        files[path] = files[path].replace(str(args["old"]), str(args["new"]), 1)
-        return "바꿈"
-    if name == "run_tests":
-        ok, out = run_tests(files)
-        return ("통과\n" if ok else "실패\n") + out
-    return "알 수 없는 도구"
+def check_backup(work):
+    test = os.path.join(work, ".check")
+    put(test, "my src/x y.txt", "1")
+    put(test, "my src/*star.txt", "2")
+    put(test, "my src/z.txt", "3")
+    put(test, "my src/no.md", "4")
+    code, _ = sh(["bash", os.path.join(work, "backup.sh"), "my src", "new out"], test)
+    out = os.path.join(test, "new out")
+    return code == 0 and os.path.isdir(out) and sorted(os.listdir(out)) == ["*star.txt", "x y.txt", "z.txt"]
+
+
+SCHEDULE = """def merge(ranges):
+    ranges.sort()
+    out = [ranges[0]]
+    for start, end in ranges[1:]:
+        if start < out[-1][1]:
+            out[-1] = (out[-1][0], end)
+        else:
+            out.append((start, end))
+    return out
+"""
+
+
+def setup_merge(work):
+    put(work, "schedule.py", SCHEDULE)
+    put(work, "test_schedule.py", "from schedule import merge\n\nassert merge([(1, 3), (2, 4)]) == [(1, 4)]\nassert merge([(1, 10), (2, 3)]) == [(1, 10)], merge([(1, 10), (2, 3)])\nprint('OK')\n")
+
+
+def check_merge(work):
+    put(work, ".hidden.py", "from schedule import merge\n"
+        "assert merge([]) == []\n"
+        "assert merge([(5, 6), (1, 2), (2, 3)]) == [(1, 3), (5, 6)]\n"
+        "assert merge([(1, 10), (2, 3), (4, 12)]) == [(1, 12)]\n"
+        "data = [(3, 4), (1, 2)]\nmerge(data)\n")
+    return sh([sys.executable, ".hidden.py"], work)[0] == 0
+
+
+def setup_dups(work):
+    for path, text in (("data/a.bin", "alpha" * 50), ("data/sub/b.bin", "alpha" * 50), ("data/c.bin", "beta" * 50),
+                       ("data/sub/deep/d e.bin", "beta" * 50), ("data/f.bin", "gamma" * 50), ("data/g.bin", "delta" * 40 + "epsil" * 10)):
+        put(work, path, text)
+
+
+def check_dups(work):
+    groups = []
+    for line in get(work, "dups.txt").replace("\\", "/").split("\n"):
+        names = sorted(n for n in ("a.bin", "b.bin", "c.bin", "d e.bin", "f.bin", "g.bin") if n in line)
+        if names:
+            groups.append(names)
+    return sorted(groups) == [["a.bin", "b.bin"], ["c.bin", "d e.bin"]]
+
+
+def setup_sales(work):
+    put(work, "sales.csv", 'name,dept,amount,status\n"Kim, A",ops,1200,paid\nLee,dev,300,paid\n"Park, B",ops,500,void\nChoi,dev,"1,050",paid\nJung,hr,70,paid\nHan,ops,30,paid\n')
+
+
+def check_sales(work):
+    try:
+        return json.loads(get(work, "totals.json")) == {"ops": 1230, "dev": 1350, "hr": 70}
+    except ValueError:
+        return False
+
+
+def setup_ps(work):
+    for i, (name, size, age) in enumerate((("old1.log", 10, 40), ("old 2.log", 20, 31), ("new.log", 30, 2), ("sub/old3.log", 40, 90), ("keep.txt", 50, 90))):
+        put(work, "logs/" + name, "x" * size)
+        stamp = time.time() - age * 86400
+        os.utime(os.path.join(work, "logs", name), (stamp, stamp))
+
+
+def check_ps(work):
+    base = os.path.join(work, "logs")
+    left = sorted(os.path.relpath(os.path.join(d, f), base).replace("\\", "/") for d, _, fs in os.walk(base) for f in fs)
+    moved = sorted(f for d, _, fs in os.walk(os.path.join(work, "archive")) for f in fs)
+    return left == ["keep.txt", "new.log"] and moved == ["old 2.log", "old1.log", "old3.log"]
 
 
 CASES = [
-    {"id": "j-backdoor", "tools": JIKIMI, "run": jikimi_run, "state": lambda: {},
-     "ask": "이 PC 에 수상한 수신 포트가 있는지 확인해줘. 있으면 포트, 프로세스 경로, 근거를 알려줘.",
-     "must": ["8080", "updsvc", "AppData"], "need_tools": {"list_ports", "process_info"}},
-    {"id": "j-spooler", "tools": JIKIMI, "run": jikimi_run, "state": lambda: {},
-     "ask": "프린터가 안 돼. 인쇄 서비스가 왜 멈췄는지 원인을 찾아줘.",
-     "must": ["hpmon77"], "need_tools": {"event_log"}},
-    {"id": "g-cart", "tools": GOCHIMI, "run": gochimi_run, "state": lambda: {"cart.py": CART, "prices.py": PRICES, "tests.py": TESTS},
-     "ask": "장바구니 합계가 수량을 반영하지 않아. 코드를 고치고 시험이 통과하는지 확인해줘.", "tests": True, "need_tools": {"run_tests"}},
-    {"id": "g-grade", "tools": GOCHIMI, "run": gochimi_run, "state": lambda: {"render.py": RENDER, "tests.py": RENDER_TESTS},
-     "ask": "등급이 없는 사용자가 있으면 화면이 죽어. 등급이 없으면 BASIC 으로 보이게 고치고 시험해줘.", "tests": True, "need_tools": {"run_tests"}},
+    {"id": "bash-log", "setup": setup_log, "check": check_log,
+     "ask": "logs/access.log 에서 HTTP 상태 코드가 401 인 요청을 IP 별로 세어, 많은 순 상위 3개를 answer.txt 에 'IP 횟수' 형식 세 줄로 저장해."},
+    {"id": "bash-fix", "setup": setup_backup, "check": check_backup,
+     "ask": "bash backup.sh docs out 이 실패해. backup.sh 를 고쳐. 첫 인자 폴더의 .txt 를 둘째 인자 폴더(없으면 만들기)로 복사해야 하고 이름에 공백이나 특수문자가 있어도 돼야 해."},
+    {"id": "py-debug", "setup": setup_merge, "check": check_merge,
+     "ask": "python3 test_schedule.py 가 실패해. schedule.py 의 merge 를 고쳐. 겹치거나 맞닿은 구간은 합치고, 빈 목록이면 빈 목록을 돌려줘야 해."},
+    {"id": "find-dups", "setup": setup_dups, "check": check_dups,
+     "ask": "data 폴더(하위 포함)에서 내용이 완전히 같은 파일들을 찾아 dups.txt 에 저장해. 한 줄에 한 묶음씩, 같은 파일 경로를 공백이 아닌 ' | ' 로 구분해."},
+    {"id": "py-csv", "setup": setup_sales, "check": check_sales,
+     "ask": "sales.csv 에서 status 가 paid 인 금액을 부서별로 합해 totals.json 에 {\"부서\": 합계숫자} 형식으로 저장해."},
+    {"id": "pwsh-archive", "setup": setup_ps, "check": check_ps,
+     "ask": "PowerShell 로, logs 폴더(하위 포함)에서 수정한 지 30일이 지난 .log 파일만 archive 폴더로 옮겨. 다른 파일은 그대로 둬."},
 ]
 
-SYSTEM = "너는 작업 에이전트다. 사실은 도구로 확인하고 결과를 지어내지 않는다. 작업이 끝나면 도구를 부르지 말고 한국어로 짧게 보고한다."
+SOLVE = {
+    "bash-log": "grep -E '\" 401 ' logs/access.log | awk '{print $1}' | sort | uniq -c | sort -rn | head -3 | awk '{print $2, $1}' > answer.txt",
+    "bash-fix": "printf '%s\\n' 'mkdir -p \"$2\"' 'for f in \"$1\"/*.txt; do cp -- \"$f\" \"$2\"/; done' > backup.sh",
+    "py-debug": "printf '%s\\n' 'def merge(r):' '    out=[]' '    for s,e in sorted(r):' '        if out and s<=out[-1][1]: out[-1]=(out[-1][0],max(out[-1][1],e))' '        else: out.append((s,e))' '    return out' > schedule.py",
+    "find-dups": "printf '%s\\n' 'data/a.bin | data/sub/b.bin' 'data/c.bin | data/sub/deep/d e.bin' > dups.txt",
+    "py-csv": "echo '{\"ops\":1230,\"dev\":1350,\"hr\":70}' > totals.json",
+    "pwsh-archive": "mkdir -p archive; mv logs/old1.log 'logs/old 2.log' logs/sub/old3.log archive/",
+}
+
+
+def fresh(case):
+    work = tempfile.mkdtemp()
+    case["setup"](work)
+    return work
+
+
+def selftest():
+    for case in CASES:
+        work = fresh(case)
+        before = case["check"](work)
+        sh(["bash", "-c", SOLVE[case["id"]]], work)
+        after = case["check"](work)
+        if before or not after:
+            sys.exit("selftest failed %s before=%s after=%s" % (case["id"], before, after))
+    print("selftest ok", flush=True)
+
+
+SYSTEM = ("너는 리눅스 작업 폴더에서 일하는 코딩 에이전트다. bash, pwsh, python3 를 쓸 수 있다. 먼저 파일을 확인하고, "
+          "코드를 짜서 실행한 뒤 결과를 검증해라. 결과를 지어내지 마라. 작업이 끝나면 도구를 부르지 말고 한국어로 짧게 보고해라.")
 
 
 SERVER = []
@@ -173,7 +238,7 @@ def stop_server():
 
 
 def chat(messages, tools):
-    body = {"messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0.1, "max_tokens": 900,
+    body = {"messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0.1, "max_tokens": 1200,
             "chat_template_kwargs": {"enable_thinking": False}, "cache_prompt": True}
     req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=900) as res:
@@ -181,23 +246,27 @@ def chat(messages, tools):
 
 
 def session(case, cut=0):
-    state = case["state"]()
+    work = fresh(case)
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": case["ask"]}]
-    used, bad, repeats, seen, tokens = [], 0, 0, set(), 0
+    used, bad, errors, tokens, failed_runs = [], 0, 0, 0, 0
     begun = time.time()
     final, resumed = "", False
     for turn in range(ROUNDS):
         if cut and turn == cut:
-            with open("checkpoint.json", "w", encoding="utf-8") as fh:
-                json.dump({"messages": messages, "state": state}, fh, ensure_ascii=False)
-            del messages, state
+            put(work, ".checkpoint.json", json.dumps({"messages": messages}, ensure_ascii=False))
+            del messages
             stop_server()
             start_server()
-            with open("checkpoint.json", encoding="utf-8") as fh:
-                saved = json.load(fh)
-            messages, state = saved["messages"], saved["state"]
+            messages = json.loads(get(work, ".checkpoint.json"))["messages"]
             resumed = True
-        res = chat(messages, case["tools"])
+        try:
+            res = chat(messages, TOOLS)
+        except urllib.error.HTTPError as exc:
+            errors += 1
+            if errors > 2:
+                final = "HTTP %d %s" % (exc.code, exc.read()[:150].decode("utf-8", "replace"))
+                break
+            continue
         tokens += res.get("usage", {}).get("completion_tokens", 0)
         msg = res["choices"][0]["message"]
         calls = msg.get("tool_calls") or []
@@ -205,41 +274,33 @@ def session(case, cut=0):
             final = re.sub(r"(?s)<think>.*?</think>", "", msg.get("content") or "").strip()
             break
         messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
-        for call in calls[:12]:
+        for call in calls:
             name = call["function"]["name"]
-            raw = call["function"].get("arguments") or "{}"
-            key = name + raw
-            repeats += key in seen
-            seen.add(key)
             try:
-                out = case["run"](name, json.loads(raw), state)
+                out = run_tool(name, json.loads(call["function"].get("arguments") or "{}"), work)
                 used.append(name)
+                failed_runs += out.startswith("exit ") and not out.startswith("exit 0")
             except Exception as exc:
                 bad += 1
                 out = "인자 오류: %s" % type(exc).__name__
-            if name == "replace_text":
-                seen = {k for k in seen if not k.startswith(("run_tests", "read_file", "grep"))}
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": str(out)[:3000]})
-        for call in calls[12:]:
-            messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": "한 번에 12개까지만 실행"})
-    checks = {"finished": bool(final), "used": case["need_tools"] <= set(used)}
-    if case.get("tests"):
-        checks["result"] = run_tests(state)[0]
-    else:
-        checks["result"] = all(word.lower() in final.lower() for word in case["must"])
-    korean = len(re.findall("[가-힣]", final))
-    checks["korean"] = korean > 10
+    ok = case["check"](work)
+    row = {"case": case["id"], "cut": cut, "pass": bool(ok and (resumed or not cut)), "reported": bool(final), "calls": len(used), "bad": bad,
+           "failed_runs": int(failed_runs), "http_errors": errors, "secs": round(time.time() - begun), "tok_s": round(tokens / max(time.time() - begun, 1), 1)}
     if cut:
-        checks["resumed"] = resumed
-    return {"case": case["id"], "cut": cut, "pass": all(checks.values()), "checks": checks, "calls": used, "bad": bad, "repeats": int(repeats),
-            "secs": round(time.time() - begun), "tok_s": round(tokens / max(time.time() - begun, 1), 1), "final": final[:500]}
+        row["resumed"] = resumed
+    if not ok:
+        row["final"] = final[:220]
+        row["tools"] = used[:8]
+    return row
 
 
 def main():
     label = sys.argv[1]
+    selftest()
     start_server()
     rows = []
-    for case, cut in [(c, 0) for c in CASES] + [(CASES[0], 1), (CASES[2], 2)]:
+    for case, cut in [(c, 0) for c in CASES] + [(CASES[1], 2), (CASES[2], 2)]:
         try:
             row = session(case, cut)
         except Exception as exc:

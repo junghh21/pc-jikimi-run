@@ -18,6 +18,8 @@ jobs:
     name: ${{ matrix.label }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - env:
           ONLY: ${{ inputs.models }}
           LABEL: ${{ matrix.label }}
@@ -40,4 +42,4 @@ jobs:
           bin=$(dirname "$(find "$PWD/llama" -name llama-server -type f | head -1)")
           LD_LIBRARY_PATH="$bin" python3 fc_probe.py "$LABEL" "$bin/llama-server" models/m.gguf
       - if: always()
-        run: test ! -f llm.log || grep -iE "error|fail|template" llm.log | head -15
+        run: test ! -f llm.log || grep -iE "chat format|error|fail" llm.log | sort | uniq -c | head -20
