@@ -81,6 +81,84 @@ READS = {
 }
 
 LOOKUPS = {
+    "web_check": r"""$ErrorActionPreference = 'SilentlyContinue'
+$target = __HOST__
+$port = __PORT__
+if ($target -notmatch '^(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})$') { 'only private IPv4 targets are allowed' } else {
+$curl = "$env:SystemRoot\System32\curl.exe"
+$base = "https://$($target):$port"
+$clock = [Diagnostics.Stopwatch]::StartNew()
+function Status([string[]]$extra, $url) { & $curl -sk -m 6 -o NUL -w '%{http_code} %{size_download} %{content_type}' @extra $url }
+$head = (& $curl -sk -m 8 -D - -o NUL "$base/") -join "`n"
+if (-not $head) { "no HTTPS answer from $base" } else {
+"target $base"
+try {
+  $tcp = New-Object Net.Sockets.TcpClient($target, $port)
+  $ssl = New-Object Net.Security.SslStream($tcp.GetStream(), $false, ([Net.Security.RemoteCertificateValidationCallback] { $true }))
+  $ssl.AuthenticateAsClient($target)
+  $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
+  "tls $($ssl.SslProtocol), certificate $($cert.Subject), expires $($cert.NotAfter.ToString('yyyy-MM-dd'))"
+  if ($cert.NotAfter -lt (Get-Date).AddDays(14)) { "WARNING: certificate expires within 14 days" }
+  $tcp.Close()
+} catch { "tls probe failed: $($_.Exception.Message)" }
+$missing = 'Strict-Transport-Security', 'X-Content-Type-Options', 'X-Frame-Options', 'Content-Security-Policy' | Where-Object { $head -notmatch "(?im)^$_\s*:" }
+if ($missing) { "WARNING: missing security headers: $($missing -join ', ')" }
+foreach ($m in [regex]::Matches($head, '(?im)^(server|x-powered-by)\s*:\s*(.+)$')) { "WARNING: server discloses $($m.Groups[1].Value): $($m.Groups[2].Value.Trim())" }
+$plain = Status @() "http://$($target):$port/"
+"plain http on the same port: $($plain.Split(' ')[0])"
+if ($plain -match '^2') { "WARNING: the port also serves unencrypted http" }
+foreach ($f in '/.env', '/.env.local', '/.git/config', '/.git/HEAD', '/package.json', '/server.js', '/server.log', '/database.sqlite', '/schema.json', '/account.json', '/settings.json', '/backup.zip', '/relay.secret', '/db-mirror.html') {
+  $r = Status @() "$base$f"
+  if ($r -match '^200 ') { "WARNING: GET $f is readable without login ($($r.Substring(4)))" }
+}
+$chunks = New-Object Collections.Generic.HashSet[string]
+foreach ($p in '/', '/admin', '/admin/dashboard', '/admin/settings', '/dashboard', '/dashboard/settings') {
+  $html = (& $curl -sk -m 8 "$base$p") -join "`n"
+  foreach ($m in [regex]::Matches($html, '/_next/static/[^"''\\ <>]+?\.js')) { [void]$chunks.Add($m.Value) }
+}
+$api = New-Object Collections.Generic.HashSet[string]
+$sockets = New-Object Collections.Generic.HashSet[string]
+$read = 0
+foreach ($c in ($chunks | Sort-Object)) {
+  if ($read -ge 60 -or $clock.Elapsed.TotalSeconds -gt 45) { break }
+  $js = (& $curl -sk -m 6 "$base$c") -join "`n"
+  $read++
+  foreach ($m in [regex]::Matches($js, '/api/[A-Za-z0-9_\-/]*[A-Za-z0-9_\-]')) { [void]$api.Add($m.Value) }
+  foreach ($m in [regex]::Matches($js, '["''`](/[a-z0-9]*[-_]?ws|/relay|/socket)["''`/?]')) { [void]$sockets.Add($m.Groups[1].Value) }
+}
+foreach ($g in 'health', 'status', 'users', 'admin', 'config', 'settings', 'logs', 'server-logs', 'files', 'db', 'backup', 'debug', 'env', 'transactions', 'customers') { [void]$api.Add("/api/$g") }
+"read $read of $($chunks.Count) page scripts, testing $($api.Count) api paths without login (GET only)"
+$tally = @{}
+$skipped = 0
+foreach ($a in ($api | Sort-Object)) {
+  if ($clock.Elapsed.TotalSeconds -gt 80) { $skipped++; continue }
+  $r = Status @() "$base$a"
+  $code = $r.Split(' ')[0]
+  $tally[$code] = 1 + $tally[$code]
+  if ($code -eq '200') { "WARNING: GET $a answers 200 without login ($($r.Substring(4)))" }
+  if ($code -match '^5') { "WARNING: GET $a fails with $code without login" }
+}
+"api status counts: $(($tally.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)x$($_.Value)" }) -join ' ')$(if ($skipped) { ", $skipped skipped for time" })"
+foreach ($g in '/ws', '/socket', '/relay/agent') { [void]$sockets.Add($g) }
+foreach ($n in ((__NAME__) -split '[ ,]+')) { if ($n -match '^[A-Za-z0-9_-]+$') { [void]$sockets.Add("/$n") } }
+foreach ($w in ($sockets | Sort-Object)) {
+  $code = & $curl -sk --http1.1 -m 3 -o NUL -w '%{http_code}' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$base$w"
+  if ($code -eq '101') { "WARNING: websocket $w accepts a connection without any credential (101)" } else { "websocket $w answered $code" }
+}
+$cors = (& $curl -sk -m 6 -D - -o NUL -H 'Origin: https://probe.invalid' "$base/api/login") -join "`n"
+if ($cors -match '(?im)^access-control-allow-origin\s*:\s*(\*|https://probe\.invalid)') { "WARNING: CORS allows a foreign origin" } else { "CORS does not allow a foreign origin" }
+$trace = (Status @('-X', 'TRACE') "$base/").Split(' ')[0]
+if ($trace -eq '200') { "WARNING: TRACE method is enabled" }
+$body = Join-Path $env:TEMP 'jikimi-webcheck.json'
+[IO.File]::WriteAllText($body, '{"passkey":"jikimi-probe-not-a-real-key"}')
+$tries = foreach ($i in 1..10) { (Status @('-X', 'POST', '-H', 'Content-Type: application/json', '--data-binary', "@$body") "$base/api/login").Split(' ')[0] }
+Remove-Item $body -Force
+"10 wrong logins in a row answered: $(($tries | Group-Object | ForEach-Object { "$($_.Name)x$($_.Count)" }) -join ' ')"
+if ($tries -contains '401' -and $tries -notcontains '429') { "WARNING: login has no attempt limit (10 wrong tries were all processed)" }
+"done in $([int]$clock.Elapsed.TotalSeconds)s"
+}
+}
+""",
     "firewall_status": r"""$p = @(Get-NetFirewallProfile)
 foreach ($x in $p) { '{0}: firewall {1}, inbound default {2}' -f $x.Name, $(if ($x.Enabled -eq 1) { 'on' } else { 'OFF' }), $x.DefaultInboundAction }
 foreach ($x in $p) { if ($x.Enabled -ne 1) { 'WARNING: {0} profile firewall is off' -f $x.Name } }
@@ -607,6 +685,7 @@ def gui_route(report_name):
 def script(text, args, stamp):
     hours = max(1, min(168, int(args.get("hours", 24))))
     text = text.replace("__HOURS__", str(hours)).replace("__NAME__", quote(str(args.get("name") or "")[:60]))
+    text = text.replace("__HOST__", quote(str(args.get("host") or "")[:60]))
     text = text.replace("__PORT__", str(max(1, min(65535, int(args.get("port", 8080))))))
     first = max(1, min(65535, int(args.get("start", 1))))
     last = max(first, min(65535, first + 10999, int(args.get("end", first + 1023))))
