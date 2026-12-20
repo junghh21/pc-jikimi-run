@@ -1,0 +1,30 @@
+name: fc_probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: qwen3.5-4b
+            url: unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf
+          - label: sawwah-4b
+            url: yousefrol/SAWWAH-4B/resolve/main/SAWWAH-4B-Q4_K_M.gguf
+          - label: qwen3.8-4b-distill
+            url: empero-ai/Qwen3.8-4B-Distill-GGUF/resolve/main/Qwen3.8-4B-Q4_K_M.gguf
+    name: ${{ matrix.label }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p models llama
+          curl -sSfL --retry 3 -o models/m.gguf "https://huggingface.co/${{ matrix.url }}"
+          curl -sSfL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b13359/llama-b13359-bin-ubuntu-x64.tar.gz | tar xz -C llama
+          bin=$(dirname "$(find "$PWD/llama" -name llama-server -type f | head -1)")
+          LD_LIBRARY_PATH="$bin" python3 fc_probe.py ${{ matrix.label }} "$bin/llama-server" models/m.gguf
+      - if: always()
+        run: grep -iE "error|fail|template" llm.log | head -15
