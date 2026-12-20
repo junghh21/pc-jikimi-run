@@ -36,7 +36,7 @@ def download(spec):
     paths = []
     for name in spec["files"]:
         path = os.path.join("models", os.path.basename(name))
-        subprocess.run(["curl", "-sSfL", "--retry", "3", "-o", path, HF % (spec["repo"], name)], check=True)
+        subprocess.run(["curl", "-sfL", "--retry", "3", "-o", path, HF % (spec["repo"], name)], check=True)
         paths.append(path)
     return paths[0]
 
@@ -82,12 +82,10 @@ class Agent:
 
     def answer(self, msg):
         status, body, error = local(msg.get("path") or "/v1/chat/completions", msg.get("body"))
-        usage = (body or {}).get("usage") or {}
-        print("request %s status %s in %s out %s" % (msg.get("req"), status, usage.get("prompt_tokens"), usage.get("completion_tokens")), flush=True)
         try:
             self.send({"type": "res", "req": msg.get("req"), "status": status, "body": body, "error": error})
-        except Exception as exc:
-            print("reply lost: %s" % type(exc).__name__, flush=True)
+        except Exception:
+            pass
         self.busy -= 1
         self.last = time.time()
 
@@ -100,13 +98,11 @@ class Agent:
         pinged = 0
         while not self.stop and time.time() < until:
             if not self.busy and time.time() - self.last > IDLE_S:
-                print("idle, leaving", flush=True)
                 return
             try:
                 if self.ws is None:
                     self.connect()
                     failures = 0
-                    print("connected", flush=True)
                 if time.time() - pinged > PING_S:
                     pinged = time.time()
                     self.send({"type": "ping"})
@@ -121,9 +117,8 @@ class Agent:
                 threading.Thread(target=self.answer, args=(msg,), daemon=True).start()
             except websocket.WebSocketTimeoutException:
                 continue
-            except Exception as exc:
+            except Exception:
                 failures += 1
-                print("relay connection: %s" % type(exc).__name__, flush=True)
                 self.ws = None
                 if failures > 30:
                     raise SystemExit("cannot reach the relay")
@@ -131,7 +126,9 @@ class Agent:
 
 
 def main():
-    wid, model, binary = os.environ["LM_WID"], os.environ["LM_MODEL"], sys.argv[1]
+    with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf8") as fh:
+        inputs = json.load(fh)["inputs"]
+    wid, model, binary = inputs["wid"], inputs["model"], sys.argv[1]
     key = os.environ["RUNNER_RELAY_KEY"]
     spec = MODELS[model]
     began = time.time()

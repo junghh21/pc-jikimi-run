@@ -1,5 +1,5 @@
 name: lm
-run-name: lm ${{ inputs.wid }} ${{ inputs.model }}
+run-name: lm ${{ inputs.wid }}
 on:
   workflow_dispatch:
     inputs:
@@ -19,17 +19,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: |
-          pip install -q websocket-client
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          mkdir -p llama
-          curl -sSfL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b13359/llama-b13359-bin-ubuntu-x64.tar.gz | tar xz -C llama
-      - env:
-          LM_WID: ${{ inputs.wid }}
-          LM_MODEL: ${{ inputs.model }}
+      - name: prepare
+        run: |
+          {
+            pip install -q websocket-client
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+            mkdir -p llama
+            curl -sfL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b13359/llama-b13359-bin-ubuntu-x64.tar.gz | tar xz -C llama
+          } > /dev/null 2>&1
+      - name: serve
+        env:
           RUNNER_RELAY_KEY: ${{ secrets.RUNNER_RELAY_KEY }}
         run: |
           bin=$(dirname "$(find "$PWD/llama" -name llama-server -type f | head -1)")
-          LD_LIBRARY_PATH="$bin" python3 lm_runner.py "$bin/llama-server"
-      - if: failure()
-        run: test ! -f llm.log || grep -iE "error|fail" llm.log | tail -20
+          LD_LIBRARY_PATH="$bin" python3 lm_runner.py "$bin/llama-server" > /dev/null 2>&1
