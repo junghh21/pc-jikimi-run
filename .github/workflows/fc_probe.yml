@@ -10,11 +10,11 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        label: [qwen3.5-4b, sawwah-4b, qwen3.8-4b-distill, spark-x2.6-4b, nemotron-bolt-e2b, xlam-2-3b]
+        label: [qwen3.5-4b, sawwah-4b, qwen3.8-4b-distill, spark-x2.6-4b, nemotron-bolt-e2b, xlam-2-3b, smolswarm-9b, qwen3.5-4b-3dcoder, qwen3.5-9b]
     name: ${{ matrix.label }}
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +30,9 @@ jobs:
             spark-x2.6-4b) url=XHToken/Spark-X2.6-4B-GGUF/resolve/main/Spark-X2.6-4B-Q4_K_M.gguf ;;
             nemotron-bolt-e2b) url=nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB/resolve/main/Nemotron-3.5-Bolt-E2B-Q4_K_M.gguf ;;
             xlam-2-3b) url=Salesforce/xLAM-2-3b-fc-r-gguf/resolve/main/xLAM-2-3B-fc-r-Q4_K_M.gguf ;;
+            smolswarm-9b) url=HuggingFaceSwarms/SmolSwarm-9B-GGUF/resolve/main/SmolSwarm-9B-Q4_K_M.gguf ;;
+            qwen3.5-4b-3dcoder) url=ccore/Qwen3.5-4B-GLB-3D-Coder/resolve/main/Qwen3.5-4B-GLB-3D-Coder-Q4_K_M.gguf ;;
+            qwen3.5-9b) url=unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf ;;
           esac
           mkdir -p models llama
           curl -sSfL --retry 3 -o models/m.gguf "https://huggingface.co/$url"
