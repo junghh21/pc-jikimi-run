@@ -109,7 +109,13 @@ $plain = Status @() "http://$($target):$port/"
 if ($plain -match '^2') { "WARNING: the port also serves unencrypted http" }
 foreach ($f in '/.env', '/.env.local', '/.git/config', '/.git/HEAD', '/package.json', '/server.js', '/server.log', '/database.sqlite', '/schema.json', '/account.json', '/settings.json', '/backup.zip', '/relay.secret', '/db-mirror.html') {
   $r = Status @() "$base$f"
-  if ($r -match '^200 ') { "WARNING: GET $f is readable without login ($($r.Substring(4)))" }
+  if ($r -match '^200 ') {
+    "WARNING: GET $f is readable without login ($($r.Substring(4)))"
+    $text = (& $curl -sk -m 6 "$base$f") -join "`n"
+    $inside = @([regex]::Matches($text, '\b(10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)\b') | ForEach-Object Value | Sort-Object -Unique)
+    $calls = @([regex]::Matches($text, '/api/[A-Za-z0-9_\-/]*[A-Za-z0-9_\-]') | ForEach-Object Value | Sort-Object -Unique)
+    if ($inside -or $calls) { "  it names internal addresses [$($inside -join ', ')] and api paths [$($calls -join ', ')]" }
+  }
 }
 $chunks = New-Object Collections.Generic.HashSet[string]
 foreach ($p in '/', '/admin', '/admin/dashboard', '/admin/settings', '/dashboard', '/dashboard/settings') {
@@ -143,7 +149,32 @@ foreach ($g in '/ws', '/socket', '/relay/agent') { [void]$sockets.Add($g) }
 foreach ($n in ((__NAME__) -split '[ ,]+')) { if ($n -match '^[A-Za-z0-9_-]+$') { [void]$sockets.Add("/$n") } }
 foreach ($w in ($sockets | Sort-Object)) {
   $code = & $curl -sk --http1.1 -m 3 -o NUL -w '%{http_code}' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$base$w"
-  if ($code -eq '101') { "WARNING: websocket $w accepts a connection without any credential (101)" } else { "websocket $w answered $code" }
+  if ($code -ne '101') { "websocket $w answered $code"; continue }
+  $reply = ''
+  try {
+    $t = New-Object Net.Sockets.TcpClient($target, $port)
+    $s = New-Object Net.Security.SslStream($t.GetStream(), $false, ([Net.Security.RemoteCertificateValidationCallback] { $true }))
+    $s.AuthenticateAsClient($target)
+    $s.ReadTimeout = 3000
+    $hello = "GET $($w)?deviceId=jikimi-probe HTTP/1.1`r`nHost: $($target):$port`r`nUpgrade: websocket`r`nConnection: Upgrade`r`nSec-WebSocket-Version: 13`r`nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==`r`n`r`n"
+    $bytes = [Text.Encoding]::ASCII.GetBytes($hello)
+    $s.Write($bytes, 0, $bytes.Length)
+    $buf = New-Object byte[] 4096
+    $null = $s.Read($buf, 0, $buf.Length)
+    $payload = [Text.Encoding]::UTF8.GetBytes('{"type":"ping"}')
+    $mask = [byte[]](1, 2, 3, 4)
+    $frame = New-Object byte[] (6 + $payload.Length)
+    $frame[0] = 0x81
+    $frame[1] = 0x80 -bor $payload.Length
+    $mask.CopyTo($frame, 2)
+    for ($i = 0; $i -lt $payload.Length; $i++) { $frame[6 + $i] = $payload[$i] -bxor $mask[$i % 4] }
+    $s.Write($frame, 0, $frame.Length)
+    $n = $s.Read($buf, 0, $buf.Length)
+    if ($n -gt 2) { $reply = [Text.Encoding]::UTF8.GetString($buf, 2, [Math]::Min($n - 2, 100)) }
+    $t.Close()
+  } catch { }
+  if ($reply) { "WARNING: websocket $w needs no credential: an anonymous client chose its own deviceId, sent a message and the server answered $reply" }
+  else { "WARNING: websocket $w accepts a connection without any credential (101)" }
 }
 $cors = (& $curl -sk -m 6 -D - -o NUL -H 'Origin: https://probe.invalid' "$base/api/login") -join "`n"
 if ($cors -match '(?im)^access-control-allow-origin\s*:\s*(\*|https://probe\.invalid)') { "WARNING: CORS allows a foreign origin" } else { "CORS does not allow a foreign origin" }
@@ -760,6 +791,14 @@ def xlam_plan(rid):
 ADVISOR = "http://127.0.0.1:8084"
 
 
+def advise(prompt, schema, tokens):
+    try:
+        text = http(ADVISOR + "/apply-template", {"messages": [{"role": "user", "content": prompt}]}, timeout=60)["prompt"]
+    except Exception:
+        text = "[INST] %s [/INST]" % prompt
+    return http(ADVISOR + "/completion", {"prompt": text, "n_predict": tokens, "temperature": 0.2, "json_schema": schema}, timeout=600)["content"]
+
+
 def security_opinion(rid):
     server = None
     started = time.time()
@@ -777,12 +816,17 @@ def security_opinion(rid):
             except (OSError, urllib.error.URLError):
                 time.sleep(3)
         say("advisor %s ready (%.0fs)" % (given["model"], time.time() - started))
-        try:
-            text = http(ADVISOR + "/apply-template", {"messages": [{"role": "user", "content": given["prompt"]}]}, timeout=60)["prompt"]
-        except Exception:
-            text = "[INST] %s [/INST]" % given["prompt"]
-        raw = http(ADVISOR + "/completion", {"prompt": text, "n_predict": 520, "temperature": 0.2, "json_schema": given["schema"]}, timeout=600)["content"]
-        body = {"raw": raw, "secs": round(time.time() - started, 1)}
+        if given.get("items"):
+            answers = []
+            for item in given["items"]:
+                try:
+                    answers.append({"id": item["id"], "raw": advise(item["prompt"], item["schema"], 650)})
+                except Exception as exc:
+                    answers.append({"id": item["id"], "raw": "", "error": type(exc).__name__})
+                say("advisor item %d/%d (%.0fs)" % (len(answers), len(given["items"]), time.time() - started))
+            body = {"items": answers, "secs": round(time.time() - started, 1)}
+        else:
+            body = {"raw": advise(given["prompt"], given["schema"], 520), "secs": round(time.time() - started, 1)}
     except Exception as exc:
         body = {"error": "%s: %s" % (type(exc).__name__, str(exc)[:80]), "secs": round(time.time() - started, 1)}
     finally:
@@ -798,7 +842,7 @@ def security_opinion(rid):
 def more_steps(job, index):
     try:
         api("/runner/%s/replan" % job["id"], {})
-        end = time.time() + 420
+        end = time.time() + 780
         while True:
             time.sleep(5)
             cur = api("/runner/" + job["id"])
