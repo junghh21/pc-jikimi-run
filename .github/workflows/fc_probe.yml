@@ -1,6 +1,10 @@
 name: fc_probe
 on:
   workflow_dispatch:
+    inputs:
+      models:
+        type: string
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -10,21 +14,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - label: qwen3.5-4b
-            url: unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf
-          - label: sawwah-4b
-            url: yousefrol/SAWWAH-4B/resolve/main/SAWWAH-4B-Q4_K_M.gguf
-          - label: qwen3.8-4b-distill
-            url: empero-ai/Qwen3.8-4B-Distill-GGUF/resolve/main/Qwen3.8-4B-Q4_K_M.gguf
+        label: [qwen3.5-4b, sawwah-4b, qwen3.8-4b-distill, spark-x2.6-4b, nemotron-bolt-e2b, xlam-2-3b]
     name: ${{ matrix.label }}
     steps:
       - uses: actions/checkout@v4
-      - run: |
+      - env:
+          ONLY: ${{ inputs.models }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          [ -z "$ONLY" ] || [[ ",$ONLY," == *",$LABEL,"* ]] || exit 0
+          case "$LABEL" in
+            qwen3.5-4b) url=unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf ;;
+            sawwah-4b) url=yousefrol/SAWWAH-4B/resolve/main/SAWWAH-4B-Q4_K_M.gguf ;;
+            qwen3.8-4b-distill) url=empero-ai/Qwen3.8-4B-Distill-GGUF/resolve/main/Qwen3.8-4B-Q4_K_M.gguf ;;
+            spark-x2.6-4b) url=XHToken/Spark-X2.6-4B-GGUF/resolve/main/Spark-X2.6-4B-Q4_K_M.gguf ;;
+            nemotron-bolt-e2b) url=nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB/resolve/main/Nemotron-3.5-Bolt-E2B-Q4_K_M.gguf ;;
+            xlam-2-3b) url=Salesforce/xLAM-2-3b-fc-r-gguf/resolve/main/xLAM-2-3B-fc-r-Q4_K_M.gguf ;;
+          esac
           mkdir -p models llama
-          curl -sSfL --retry 3 -o models/m.gguf "https://huggingface.co/${{ matrix.url }}"
+          curl -sSfL --retry 3 -o models/m.gguf "https://huggingface.co/$url"
           curl -sSfL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b13359/llama-b13359-bin-ubuntu-x64.tar.gz | tar xz -C llama
           bin=$(dirname "$(find "$PWD/llama" -name llama-server -type f | head -1)")
-          LD_LIBRARY_PATH="$bin" python3 fc_probe.py ${{ matrix.label }} "$bin/llama-server" models/m.gguf
+          LD_LIBRARY_PATH="$bin" python3 fc_probe.py "$LABEL" "$bin/llama-server" models/m.gguf
       - if: always()
-        run: grep -iE "error|fail|template" llm.log | head -15
+        run: test ! -f llm.log || grep -iE "error|fail|template" llm.log | head -15
