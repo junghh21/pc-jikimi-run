@@ -205,7 +205,7 @@ def session(case, cut=0):
             final = re.sub(r"(?s)<think>.*?</think>", "", msg.get("content") or "").strip()
             break
         messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
-        for call in calls[:4]:
+        for call in calls[:12]:
             name = call["function"]["name"]
             raw = call["function"].get("arguments") or "{}"
             key = name + raw
@@ -220,8 +220,8 @@ def session(case, cut=0):
             if name == "replace_text":
                 seen = {k for k in seen if not k.startswith(("run_tests", "read_file", "grep"))}
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": str(out)[:3000]})
-        for call in calls[4:]:
-            messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": "한 번에 4개까지만 실행"})
+        for call in calls[12:]:
+            messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": "한 번에 12개까지만 실행"})
     checks = {"finished": bool(final), "used": case["need_tools"] <= set(used)}
     if case.get("tests"):
         checks["result"] = run_tests(state)[0]
