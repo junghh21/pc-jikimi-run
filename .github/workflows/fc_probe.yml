@@ -13,11 +13,11 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        label: [qwen3.5-4b, sawwah-4b, qwen3.8-4b-distill, spark-x2.6-4b, nemotron-bolt-e2b, xlam-2-3b, smolswarm-9b, qwen3.5-4b-3dcoder, qwen3.5-9b]
+        label: [qwen3.5-4b, sawwah-4b, qwen3.8-4b-distill, spark-x2.6-4b, nemotron-bolt-e2b, xlam-2-3b, smolswarm-9b, qwen3.5-4b-3dcoder, qwen3.5-9b, qwen3.8-9b-distill, qwen4-35b-a3b]
     name: ${{ matrix.label }}
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +29,7 @@ jobs:
           ONLY_CASES: ${{ inputs.cases }}
         run: |
           [ -z "$ONLY" ] || [[ ",$ONLY," == *",$LABEL,"* ]] || exit 0
+          extra=""
           case "$LABEL" in
             qwen3.5-4b) url=unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf ;;
             sawwah-4b) url=yousefrol/SAWWAH-4B/resolve/main/SAWWAH-4B-Q4_K_M.gguf ;;
@@ -39,12 +40,24 @@ jobs:
             smolswarm-9b) url=HuggingFaceSwarms/SmolSwarm-9B-GGUF/resolve/main/SmolSwarm-9B-Q4_K_M.gguf ;;
             qwen3.5-4b-3dcoder) url=ccore/Qwen3.5-4B-GLB-3D-Coder/resolve/main/Qwen3.5-4B-GLB-3D-Coder-Q4_K_M.gguf ;;
             qwen3.5-9b) url=unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf ;;
+            qwen3.8-9b-distill) url=empero-ai/Qwen3.8-9B-Distill-GGUF/resolve/main/Qwen3.8-9B-Q4_K_M.gguf ;;
+            qwen4-35b-a3b)
+              base=unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS
+              url=$base-00001-of-00002.gguf
+              extra=$base-00002-of-00002.gguf
+              export SERVER_ARGS="--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU --no-warmup" ;;
           esac
           mkdir -p models llama bin
           install -m 755 fake_wa.py bin/wa
-          curl -sSfL --retry 3 -o models/m.gguf "https://huggingface.co/$url"
+          model=models/m.gguf
+          if [ -n "$extra" ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+            model=models/$(basename "$url")
+            curl -sSfL --retry 3 -o "models/$(basename "$extra")" "https://huggingface.co/$extra"
+          fi
+          curl -sSfL --retry 3 -o "$model" "https://huggingface.co/$url"
           curl -sSfL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b13359/llama-b13359-bin-ubuntu-x64.tar.gz | tar xz -C llama
           bin=$(dirname "$(find "$PWD/llama" -name llama-server -type f | head -1)")
-          LD_LIBRARY_PATH="$bin" python3 fc_probe.py "$LABEL" "$bin/llama-server" models/m.gguf
+          LD_LIBRARY_PATH="$bin" python3 fc_probe.py "$LABEL" "$bin/llama-server" "$model"
       - if: always()
         run: test ! -f llm.log || grep -iE "chat format|error|fail" llm.log | sort | uniq -c | head -20

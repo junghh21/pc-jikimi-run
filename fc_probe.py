@@ -257,9 +257,9 @@ SERVER = []
 
 
 def start_server():
-    cmd = [sys.argv[2], "-m", sys.argv[3], "--jinja", "-c", "8192", "-t", "4", "--parallel", "1", "--port", "8083"]
+    cmd = [sys.argv[2], "-m", sys.argv[3], "--jinja", "-c", "8192", "-t", "4", "--parallel", "1", "--port", "8083"] + os.environ.get("SERVER_ARGS", "").split()
     SERVER.append(subprocess.Popen(cmd, stdout=open("llm.log", "a"), stderr=subprocess.STDOUT))
-    for _ in range(200):
+    for _ in range(900):
         try:
             urllib.request.urlopen(BASE + "/health", timeout=3).read()
             return
@@ -278,7 +278,7 @@ def chat(messages, tools):
     body = {"messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0.1, "max_tokens": 1200,
             "chat_template_kwargs": {"enable_thinking": False}, "cache_prompt": True}
     req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=900) as res:
+    with urllib.request.urlopen(req, timeout=3600) as res:
         return json.load(res)
 
 
